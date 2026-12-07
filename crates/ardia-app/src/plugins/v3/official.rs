@@ -1,0 +1,280 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use serde::{Deserialize, Serialize};
+
+use super::discovery::read_manifest_text;
+use super::grants::GRANTS_FOLDER;
+use super::manifest::{self, ManifestV3};
+use crate::plugins::folders::PinEntry;
+use crate::plugins::official::{self as legacy, Download, Limits, discard, snapshot, unpack};
+
+pub const RECEIPTS_FILE: &str = "official.json";
+pub const MAX_RECEIPTS_BYTES: u64 = 64 * 1024;
+pub const NOT_IN_CATALOG: &str = "Ardia's catalog has no official plugin by that name";
+pub const NOT_FOR_PLATFORM: &str = "Ardia's catalog has no download of it for this computer";
+pub const FOLDER_TAKEN: &str = "a plugin folder by that name is already there and isn't Ardia's official copy, so it was left alone";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Receipt {
+    pub sha256: String,
+    pub version: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Stored {
+    version: u32,
+    plugins: BTreeMap<String, Receipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub name: String,
+    pub version: String,
+    pub previous: Option<String>,
+    pub folder: PathBuf,
+}
+
+pub fn receipts_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(GRANTS_FOLDER).join(RECEIPTS_FILE)
+}
+
+pub fn read_receipts(data_dir: &Path) -> BTreeMap<String, Receipt> {
+    crate::plugins::folders::read_regular_capped(&receipts_path(data_dir), MAX_RECEIPTS_BYTES)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Stored>(&text).ok())
+        .map(|stored| stored.plugins)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(name, receipt)| manifest::valid_id(name) && legacy::is_sha(&receipt.sha256))
+        .collect()
+}
+
+fn write_receipts(data_dir: &Path, plugins: BTreeMap<String, Receipt>) -> Result<(), String> {
+    let path = receipts_path(data_dir);
+    let stored = Stored {
+        version: 1,
+        plugins,
+    };
+    serde_json::to_vec_pretty(&stored)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| {
+                    let staged = path.with_extension(format!("json.{}.tmp", std::process::id()));
+                    std::fs::write(&staged, bytes).and_then(|()| std::fs::rename(&staged, &path))
+                })
+        })
+        .map_err(|error| format!("Ardia couldn't record its official plugin copy ({error})"))
+}
+
+pub fn forget_receipt(data_dir: &Path, name: &str) -> Result<bool, String> {
+    let mut receipts = read_receipts(data_dir);
+    if receipts.remove(name).is_none() {
+        return Ok(false);
+    }
+    write_receipts(data_dir, receipts).map(|()| true)
+}
+
+pub fn entry<'a>(catalog: &'a [PinEntry], name: &str) -> Option<&'a PinEntry> {
+    catalog.iter().find(|entry| entry.name == name)
+}
+
+pub fn verified(
+    catalog: &[PinEntry],
+    receipts: &BTreeMap<String, Receipt>,
+    root: &Path,
+    id: &str,
+    dir: &Path,
+) -> bool {
+    let Some(receipt) = receipts.get(id) else {
+        return false;
+    };
+    dir == root.join(id)
+        && entry(catalog, id).is_some_and(|entry| entry.trusts(&receipt.sha256))
+        && legacy::tree_payload_digest(dir).is_some_and(|digest| digest == receipt.digest)
+}
+
+pub fn up_to_date(catalog: &[PinEntry], receipts: &BTreeMap<String, Receipt>, name: &str) -> bool {
+    entry(catalog, name)
+        .zip(receipts.get(name))
+        .is_some_and(|(entry, receipt)| entry.sha256 == receipt.sha256)
+}
+
+fn unique_tag() -> String {
+    format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple())
+}
+
+fn scratch_in(data_dir: &Path) -> Result<PathBuf, String> {
+    let scratch = data_dir
+        .join(GRANTS_FOLDER)
+        .join(format!(".official-{}", unique_tag()));
+    std::fs::create_dir_all(&scratch)
+        .map_err(|error| format!("its download folder couldn't be made ({error})"))?;
+    Ok(scratch)
+}
+
+fn checked_manifest(stage: &Path, name: &str) -> Result<ManifestV3, String> {
+    let text = read_manifest_text(stage).ok_or("its plugin.json can't be read")?;
+    if !manifest::declares_v3(&text) {
+        return Err("it isn't a manifest 3 plugin".into());
+    }
+    let parsed = manifest::parse(&text).map_err(|problems| problems.join("; "))?;
+    if parsed.id != name {
+        return Err(format!("its plugin.json names {}, not {name}", parsed.id));
+    }
+    Ok(parsed)
+}
+
+fn swap_in(stage: &Path, target: &Path) -> Result<(), String> {
+    let parked = target.with_file_name(format!(
+        ".{}.previous-{}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugin"),
+        unique_tag()
+    ));
+    let had = std::fs::symlink_metadata(target).is_ok();
+    if had {
+        std::fs::rename(target, &parked)
+            .map_err(|error| format!("the earlier copy couldn't be moved aside ({error})"))?;
+    }
+    if let Err(error) = std::fs::rename(stage, target) {
+        if had {
+            let _ = std::fs::rename(&parked, target);
+        }
+        return Err(format!("the new copy couldn't be put in place ({error})"));
+    }
+    if had {
+        discard(&parked);
+    }
+    Ok(())
+}
+
+pub struct Package<'a> {
+    pub data_dir: &'a Path,
+    pub root: &'a Path,
+    pub entry: &'a PinEntry,
+    pub limits: Limits,
+}
+
+pub fn install_archive(package: &Package<'_>, archive: &Path) -> Result<Installed, String> {
+    let scratch = scratch_in(package.data_dir)?;
+    let outcome = install_with_scratch(package, archive, &scratch);
+    discard(&scratch);
+    outcome
+}
+
+fn install_with_scratch(
+    package: &Package<'_>,
+    archive: &Path,
+    scratch: &Path,
+) -> Result<Installed, String> {
+    let entry = package.entry;
+    let held =
+        snapshot(archive, scratch, &package.limits).ok_or("the download couldn't be read")?;
+    if held.sha != entry.sha256 {
+        ardia_telemetry::counts::count("plugin_v3_official_refused");
+        return Err(format!(
+            "the download doesn't match the copy Ardia's catalog pins (SHA-256 {}…, not {}…)",
+            &held.sha[..12],
+            &entry.sha256[..12.min(entry.sha256.len())]
+        ));
+    }
+    let receipts = read_receipts(package.data_dir);
+    let target = package.root.join(&entry.name);
+    if std::fs::symlink_metadata(&target).is_ok() && !receipts.contains_key(&entry.name) {
+        return Err(FOLDER_TAKEN.into());
+    }
+    std::fs::create_dir_all(package.root)
+        .map_err(|error| format!("the plugins folder couldn't be made ({error})"))?;
+    let stage = package
+        .root
+        .join(format!(".{}.staging-{}", entry.name, unique_tag()));
+    let mut file = held.file;
+    let staged = std::fs::create_dir(&stage)
+        .map_err(|error| format!("its folder couldn't be made ({error})"))
+        .and_then(|()| unpack(&mut file, &entry.name, &stage, scratch, &package.limits))
+        .and_then(|()| checked_manifest(&stage, &entry.name))
+        .and_then(|parsed| {
+            legacy::tree_payload_digest(&stage)
+                .map(|digest| (parsed, digest))
+                .ok_or_else(|| "its files couldn't be read back".to_owned())
+        });
+    let (parsed, digest) = match staged {
+        Ok(found) => found,
+        Err(problem) => {
+            discard(&stage);
+            return Err(problem);
+        }
+    };
+    if let Err(problem) = swap_in(&stage, &target) {
+        discard(&stage);
+        return Err(problem);
+    }
+    let previous = receipts
+        .get(&entry.name)
+        .map(|receipt| receipt.version.clone());
+    let mut receipts = receipts;
+    receipts.insert(
+        entry.name.clone(),
+        Receipt {
+            sha256: held.sha,
+            version: parsed.version.clone(),
+            digest,
+        },
+    );
+    write_receipts(package.data_dir, receipts)?;
+    ardia_telemetry::counts::count("plugin_v3_official_installed");
+    Ok(Installed {
+        name: entry.name.clone(),
+        version: parsed.version,
+        previous,
+        folder: target,
+    })
+}
+
+pub struct Downloaded {
+    scratch: PathBuf,
+    pub archive: PathBuf,
+}
+
+impl Drop for Downloaded {
+    fn drop(&mut self) {
+        discard(&self.scratch);
+    }
+}
+
+pub fn download(package: &Package<'_>, transport: &dyn Download) -> Result<Downloaded, String> {
+    let entry = package.entry;
+    let (Some(url), Some(file)) = (entry.url.as_deref(), entry.file.as_deref()) else {
+        return Err(NOT_FOR_PLATFORM.into());
+    };
+    let scratch = scratch_in(package.data_dir)?;
+    let downloaded = Downloaded {
+        archive: scratch.join(file),
+        scratch,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    transport
+        .download(
+            url,
+            &downloaded.archive,
+            &cancel,
+            &mut |_, _| {},
+            &package.limits,
+        )
+        .map_err(|failure| failure.detail)?;
+    Ok(downloaded)
+}
+
+#[cfg(all(test, unix))]
+#[path = "official_tests.rs"]
+mod tests;

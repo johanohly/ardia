@@ -113,6 +113,7 @@ impl Manager {
         }
         let _serial = self.lifecycle.lock();
         self.disable_locked(id);
+        self.unlink_programs(id, true);
         let installed = self.roots()[0].0.join(id);
         if installed.is_dir() {
             std::fs::remove_dir_all(&installed).map_err(|error| error.to_string())?;

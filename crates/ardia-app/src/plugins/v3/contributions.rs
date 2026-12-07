@@ -111,6 +111,8 @@ pub struct Contributions {
     pub scripts: Vec<ScriptDecl>,
     pub styles: Vec<StyleDecl>,
     pub themes: Vec<ThemeDecl>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<super::program_decls::ProgramDecl>,
 }
 
 impl Contributions {
@@ -525,6 +527,7 @@ pub fn read(contributes: &Map<String, Value>, problems: &mut Vec<String>) -> Con
         scripts: read_scripts(contributes, problems),
         styles: read_styles(contributes, problems),
         themes: read_themes(contributes, problems),
+        programs: super::program_decls::read_programs(contributes, problems),
     }
 }
 

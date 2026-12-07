@@ -10,6 +10,7 @@ pub mod fs_ops;
 pub mod fs_ops_windows;
 pub mod net;
 pub mod process;
+pub mod programs;
 pub mod scripts;
 pub mod secrets;
 pub mod shortcuts;

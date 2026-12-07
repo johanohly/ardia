@@ -15,8 +15,12 @@ pub mod journal;
 pub mod lane;
 pub mod manager;
 pub mod manifest;
+pub mod migrate;
+pub mod official;
 pub mod pillars;
 pub mod pillars_shared;
+pub mod program_decls;
+pub mod programs;
 pub mod scripts;
 pub mod staging;
 pub mod style_shim;
@@ -43,6 +47,8 @@ mod inflight_tests;
 mod late_tests;
 #[cfg(test)]
 mod pillars_tests;
+#[cfg(test)]
+mod programs_tests;
 #[cfg(test)]
 mod reply_tests;
 #[cfg(test)]

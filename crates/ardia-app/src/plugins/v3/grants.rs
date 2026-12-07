@@ -259,6 +259,13 @@ pub fn access_items(manifest: &ManifestV3) -> Vec<AccessItem> {
         caps.net.as_ref(),
         "any server",
     ));
+    if let Some(detail) = super::capabilities::programs_disclosure(&manifest.contributions.programs)
+    {
+        items.push(AccessItem {
+            blast: Blast::Subprocesses,
+            detail,
+        });
+    }
     let mut flagged = |on: bool, blast: Blast, detail: &str| {
         if on {
             items.push(AccessItem {

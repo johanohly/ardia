@@ -6,6 +6,7 @@ use ardia_ui::chrome_slots::{Composition, MAX_PANEL_TITLE_BYTES, SlotId};
 pub use super::capabilities::Capabilities;
 use super::capabilities::read_capabilities;
 use super::contributions::{self, Contributions};
+use super::program_decls::{self, Metadata, TelemetryDisclosure};
 
 pub const MANIFEST_VERSION: i64 = 3;
 pub const MANIFEST_FILE: &str = "plugin.json";
@@ -64,6 +65,9 @@ pub struct ManifestV3 {
     pub shortcuts: Vec<ShortcutDecl>,
     pub commands: Vec<CommandDecl>,
     pub contributions: Contributions,
+    pub official: bool,
+    pub always_on: bool,
+    pub telemetry: Option<TelemetryDisclosure>,
 }
 
 impl ManifestV3 {
@@ -114,6 +118,11 @@ impl ManifestV3 {
         if self.contributions != Contributions::default() {
             let contributed = serde_json::to_string(&self.contributions).unwrap_or_default();
             feed(&mut hasher, &contributed);
+        }
+        if self.official || self.always_on || self.telemetry.is_some() {
+            hasher.update([u8::from(self.official), u8::from(self.always_on)]);
+            let telemetry = serde_json::to_string(&self.telemetry).unwrap_or_default();
+            feed(&mut hasher, &telemetry);
         }
         let digest = hasher.finalize();
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -448,6 +457,11 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         }
     };
     let mut problems = reader.problems;
+    let Metadata {
+        official,
+        always_on,
+        telemetry,
+    } = program_decls::read_metadata(&doc, &mut problems);
     let capabilities = read_capabilities(doc.get("capabilities"), &mut problems);
     let empty = Map::new();
     let contributes = match doc.get("contributes") {
@@ -463,6 +477,17 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
     let shortcuts = read_shortcuts(contributes, &mut problems);
     let commands = read_commands(contributes, &mut problems);
     let contributions = contributions::read(contributes, &mut problems);
+    program_decls::check(
+        &id,
+        &Metadata {
+            official,
+            always_on,
+            telemetry: telemetry.clone(),
+        },
+        &contributions.programs,
+        capabilities.programs,
+        &mut problems,
+    );
     if !contributions.extensions.is_empty() && !capabilities.extensions {
         problems.push("contributes.extensions needs capabilities.extensions".into());
     }
@@ -516,6 +541,9 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         shortcuts,
         commands,
         contributions,
+        official,
+        always_on,
+        telemetry,
     })
 }
 

@@ -27,6 +27,8 @@ pub struct Capabilities {
     pub extensions: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scripts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub programs: bool,
 }
 
 fn details(value: &Value, key: &str, problems: &mut Vec<String>) -> Option<Vec<String>> {
@@ -105,6 +107,7 @@ pub(super) fn read_capabilities(value: Option<&Value>, problems: &mut Vec<String
         "privateWindows",
         "extensions",
         "scripts",
+        "programs",
     ];
     for key in caps.keys() {
         if !KNOWN.contains(&key.as_str()) {
@@ -153,6 +156,7 @@ pub(super) fn read_capabilities(value: Option<&Value>, problems: &mut Vec<String
         webview,
         private_windows: flag(caps, "privateWindows", problems),
         extensions: flag(caps, "extensions", problems),
+        programs: flag(caps, "programs", problems),
         scripts: caps
             .get("scripts")
             .and_then(|value| details(value, "scripts", problems))
@@ -170,5 +174,25 @@ pub(super) fn read_capabilities(value: Option<&Value>, problems: &mut Vec<String
                     })
                     .collect()
             }),
+    }
+}
+
+pub const PROGRAMS_DISCLOSURE: &str =
+    "so terminals, scripts and agents can run it even while Ardia is closed";
+
+pub fn programs_disclosure(programs: &[super::program_decls::ProgramDecl]) -> Option<String> {
+    let names: Vec<&str> = programs
+        .iter()
+        .map(|program| program.name.as_str())
+        .collect();
+    match names.as_slice() {
+        [] => None,
+        [one] => Some(format!(
+            "Puts the {one} command on your PATH {PROGRAMS_DISCLOSURE}"
+        )),
+        many => Some(format!(
+            "Puts the {} commands on your PATH {PROGRAMS_DISCLOSURE}",
+            many.join(", ")
+        )),
     }
 }

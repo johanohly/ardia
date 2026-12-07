@@ -36,6 +36,7 @@ pub struct Places {
     pub bin_dir: PathBuf,
     pub shadowable: Vec<PathBuf>,
     pub confined: Option<PathBuf>,
+    pub handoff: Option<PathBuf>,
 }
 
 impl Places {
@@ -45,6 +46,7 @@ impl Places {
             bin_dir,
             shadowable: os::system_dirs(),
             confined: None,
+            handoff: None,
         }
     }
 
@@ -410,6 +412,22 @@ impl Bin {
         target: &[u8],
         before_claim: impl FnOnce(),
     ) -> Swapped {
+        self.swap_from(name, existing, &self.store, target, before_claim)
+    }
+
+    fn handed_off(&self, name: &str, plugin: &str, earlier: &Path) -> Option<Vec<u8>> {
+        let old = os::read_launcher(&self.entry(name), earlier)?;
+        is_launcher_path(&old, earlier, Some(plugin)).then_some(old)
+    }
+
+    fn swap_from(
+        &self,
+        name: &str,
+        existing: &[u8],
+        existing_store: &Path,
+        target: &[u8],
+        before_claim: impl FnOnce(),
+    ) -> Swapped {
         let entry = self.entry(name);
         let hidden = format!(".{}.{}", os::launcher_file(name), unique_tag());
         let staged = self.path.join(&hidden);
@@ -428,7 +446,7 @@ impl Bin {
                 _ => Swapped::Failed,
             });
         }
-        if os::read_launcher(&claimed, &self.store).as_deref() != Some(existing) {
+        if os::read_launcher(&claimed, existing_store).as_deref() != Some(existing) {
             if !moved_without_replacing(&claimed, &entry) {
                 log::warn!(
                     "a launcher that changed while Ardia replaced it was kept as {}",
@@ -522,6 +540,7 @@ fn link_problem_adopting(
 enum Seen {
     Absent,
     Present(Vec<u8>),
+    HandOff(Vec<u8>, PathBuf),
 }
 
 fn check_link(
@@ -582,6 +601,11 @@ fn check_link(
         ),
         Cause::Taken,
     );
+    if let Some(earlier) = places.handoff.as_deref()
+        && let Some(old) = bin.handed_off(&program.name, plugin, earlier)
+    {
+        return Ok(Seen::HandOff(old, earlier.to_path_buf()));
+    }
     let Some(existing) = bin.target_bytes(&program.name) else {
         return Err(taken);
     };
@@ -657,6 +681,11 @@ fn commit_link(
         Seen::Present(_) if now.as_deref() == Some(target) => Ok(LinkedOne::Kept),
         Seen::Present(existing) if now.as_ref() != Some(existing) => Err(changed),
         Seen::Present(existing) => match bin.swap(name, existing, target) {
+            Swapped::Done => Ok(written()),
+            Swapped::Changed => Err(changed),
+            Swapped::Failed => Err(failed),
+        },
+        Seen::HandOff(old, earlier) => match bin.swap_from(name, old, earlier, target, || {}) {
             Swapped::Done => Ok(written()),
             Swapped::Changed => Err(changed),
             Swapped::Failed => Err(failed),

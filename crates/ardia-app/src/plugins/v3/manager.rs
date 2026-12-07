@@ -30,6 +30,9 @@ pub const MAX_INSTALL_FILES: usize = 4096;
 #[path = "manager_ops.rs"]
 mod ops;
 
+#[path = "manager_catalog.rs"]
+mod catalog;
+
 pub use ops::theme_info;
 
 pub struct ManagerConfig {
@@ -74,6 +77,7 @@ pub struct Manager {
     folder_watch: Mutex<Option<Arc<crate::folder_watch::FolderWatcher>>>,
     cdp_routes: Arc<host::cdp::Routes>,
     pillar_shared: Arc<pillars::Shared>,
+    programs: Arc<super::programs::Linker>,
 }
 
 struct WorkGuard(Arc<Manager>);
@@ -100,6 +104,10 @@ impl Manager {
         };
         let pillar_shared =
             pillars::Shared::new(&config.data_dir, Arc::clone(&env), config.persist_grants);
+        let programs = Arc::new(super::programs::Linker::new(
+            &config.data_dir,
+            config.isolated,
+        ));
         Arc::new(Manager {
             config,
             env,
@@ -114,6 +122,7 @@ impl Manager {
             folder_watch: Mutex::new(None),
             cdp_routes: Arc::default(),
             pillar_shared,
+            programs,
         })
     }
 
@@ -360,7 +369,8 @@ impl Manager {
         } else {
             None
         };
-        let modules = host::modules(&ctx, pillars.as_ref());
+        let mut modules = host::modules(&ctx, pillars.as_ref());
+        modules.extend(self.programs_module(&ctx));
         let widgets = plugin_widgets(&WidgetPolicy {
             tab_viewport: effective.tab_viewport,
             webview_origins: if effective.webview_origins {
@@ -455,6 +465,7 @@ impl Manager {
         if let Some(pillars) = &pillars {
             pillars.start();
         }
+        self.link_programs(id);
         telemetry::note(Event::Enabled);
         telemetry::took(Timing::Enable, started.elapsed());
         Ok(())
@@ -467,6 +478,7 @@ impl Manager {
 
     fn disable_locked(&self, id: &str) -> bool {
         let stopped = self.stop_locked(id, true);
+        self.unlink_programs(id, false);
         if !stopped {
             self.retire_leftovers(id);
         }
