@@ -310,10 +310,20 @@ fn the_catalog_dispatch_installs_migrates_and_updates_a_manifest_3_package() {
     assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_ok());
 }
 
-#[derive(Default)]
 struct Legacy {
     listed: Mutex<bool>,
+    official: Mutex<bool>,
     removed: Mutex<Vec<String>>,
+}
+
+impl Default for Legacy {
+    fn default() -> Self {
+        Self {
+            listed: Mutex::new(false),
+            official: Mutex::new(true),
+            removed: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl LegacyPlugins for Legacy {
@@ -321,14 +331,14 @@ impl LegacyPlugins for Legacy {
         (*self.listed.lock()).then(|| PluginDetail {
             name: name.to_owned(),
             title: "Legacy copy".into(),
-            official: true,
+            official: *self.official.lock(),
             ..PluginDetail::default()
         })
     }
 
     fn removal_identity(&self, _name: &str) -> Option<RemovalIdentity> {
         (*self.listed.lock()).then(|| RemovalIdentity {
-            official: true,
+            official: *self.official.lock(),
             folder_id: "legacy".into(),
         })
     }
@@ -409,6 +419,15 @@ fn settings_detail_removal_and_path_status_reach_the_manager_that_owns_the_insta
     let identity = route.removal_identity("cli").unwrap();
     assert_eq!(identity.folder_id, "legacy");
     assert_eq!(route.linked_programs("cli")[0].program, "legacy-ardia");
+    legacy.removed.lock().clear();
+    *legacy.official.lock() = false;
+    install_cli(&bench);
+    removes_through_v3(&route, &bench);
+    assert!(
+        legacy.removed.lock().is_empty(),
+        "a same-named personal plugin is never deleted with the official copy"
+    );
+    assert!(*legacy.listed.lock());
 }
 
 fn installed_then_tampered(bench: &Bench) -> Vec<super::super::folders::PinEntry> {

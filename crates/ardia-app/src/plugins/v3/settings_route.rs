@@ -69,6 +69,7 @@ impl Route<'_> {
         let Some((legacy, identity)) = self
             .legacy
             .and_then(|legacy| Some((legacy, legacy.removal_identity(name)?)))
+            .filter(|(_, identity)| identity.official)
         else {
             return removal;
         };
