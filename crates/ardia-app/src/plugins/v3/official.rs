@@ -9,7 +9,9 @@ use super::discovery::read_manifest_text;
 use super::grants::GRANTS_FOLDER;
 use super::manifest::{self, ManifestV3};
 use crate::plugins::folders::PinEntry;
-use crate::plugins::official::{self as legacy, Download, Limits, discard, snapshot, unpack};
+use crate::plugins::official::{
+    self as legacy, Download, Limits, Pinned, discard, snapshot, tree_pinned, unpack,
+};
 
 pub const RECEIPTS_FILE: &str = "official.json";
 pub const MAX_RECEIPTS_BYTES: u64 = 64 * 1024;
@@ -68,7 +70,11 @@ fn write_receipts(data_dir: &Path, plugins: BTreeMap<String, Receipt>) -> Result
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|()| {
                     let staged = path.with_extension(format!("json.{}.tmp", std::process::id()));
-                    std::fs::write(&staged, bytes).and_then(|()| std::fs::rename(&staged, &path))
+                    std::fs::write(&staged, bytes)
+                        .and_then(|()| std::fs::rename(&staged, &path))
+                        .inspect_err(|_| {
+                            let _ = std::fs::remove_file(&staged);
+                        })
                 })
         })
         .map_err(|error| format!("Ardia couldn't record its official plugin copy ({error})"))
@@ -86,6 +92,20 @@ pub fn entry<'a>(catalog: &'a [PinEntry], name: &str) -> Option<&'a PinEntry> {
     catalog.iter().find(|entry| entry.name == name)
 }
 
+pub fn trusted_copy(
+    catalog: &[PinEntry],
+    receipts: &BTreeMap<String, Receipt>,
+    id: &str,
+    dir: &Path,
+) -> Option<Arc<Pinned>> {
+    let receipt = receipts.get(id)?;
+    if dir.file_name()? != id || !entry(catalog, id)?.trusts(&receipt.sha256) {
+        return None;
+    }
+    let pinned = tree_pinned(dir)?;
+    (pinned.payload() == receipt.digest).then(|| Arc::new(pinned))
+}
+
 pub fn verified(
     catalog: &[PinEntry],
     receipts: &BTreeMap<String, Receipt>,
@@ -93,12 +113,7 @@ pub fn verified(
     id: &str,
     dir: &Path,
 ) -> bool {
-    let Some(receipt) = receipts.get(id) else {
-        return false;
-    };
-    dir == root.join(id)
-        && entry(catalog, id).is_some_and(|entry| entry.trusts(&receipt.sha256))
-        && legacy::tree_payload_digest(dir).is_some_and(|digest| digest == receipt.digest)
+    dir == root.join(id) && trusted_copy(catalog, receipts, id, dir).is_some()
 }
 
 pub fn up_to_date(catalog: &[PinEntry], receipts: &BTreeMap<String, Receipt>, name: &str) -> bool {
@@ -132,7 +147,7 @@ fn checked_manifest(stage: &Path, name: &str) -> Result<ManifestV3, String> {
     Ok(parsed)
 }
 
-fn swap_in(stage: &Path, target: &Path) -> Result<(), String> {
+fn swap_in(stage: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
     let parked = target.with_file_name(format!(
         ".{}.previous-{}",
         target
@@ -152,10 +167,14 @@ fn swap_in(stage: &Path, target: &Path) -> Result<(), String> {
         }
         return Err(format!("the new copy couldn't be put in place ({error})"));
     }
-    if had {
-        discard(&parked);
+    Ok(had.then_some(parked))
+}
+
+fn swap_back(target: &Path, parked: Option<PathBuf>) {
+    discard(target);
+    if let Some(parked) = parked {
+        let _ = std::fs::rename(parked, target);
     }
-    Ok(())
 }
 
 pub struct Package<'a> {
@@ -204,8 +223,8 @@ fn install_with_scratch(
         .and_then(|()| unpack(&mut file, &entry.name, &stage, scratch, &package.limits))
         .and_then(|()| checked_manifest(&stage, &entry.name))
         .and_then(|parsed| {
-            legacy::tree_payload_digest(&stage)
-                .map(|digest| (parsed, digest))
+            tree_pinned(&stage)
+                .map(|pinned| (parsed, pinned.payload().to_owned()))
                 .ok_or_else(|| "its files couldn't be read back".to_owned())
         });
     let (parsed, digest) = match staged {
@@ -215,10 +234,13 @@ fn install_with_scratch(
             return Err(problem);
         }
     };
-    if let Err(problem) = swap_in(&stage, &target) {
-        discard(&stage);
-        return Err(problem);
-    }
+    let parked = match swap_in(&stage, &target) {
+        Ok(parked) => parked,
+        Err(problem) => {
+            discard(&stage);
+            return Err(problem);
+        }
+    };
     let previous = receipts
         .get(&entry.name)
         .map(|receipt| receipt.version.clone());
@@ -231,7 +253,13 @@ fn install_with_scratch(
             digest,
         },
     );
-    write_receipts(package.data_dir, receipts)?;
+    if let Err(problem) = write_receipts(package.data_dir, receipts) {
+        swap_back(&target, parked);
+        return Err(problem);
+    }
+    if let Some(parked) = parked {
+        discard(&parked);
+    }
     ardia_telemetry::counts::count("plugin_v3_official_installed");
     Ok(Installed {
         name: entry.name.clone(),

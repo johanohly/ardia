@@ -8,9 +8,14 @@ use serde_json::{Value, json};
 use super::env::{DevtoolsOp, Done, Guard, V3Env, Watcher};
 use super::manager::{Manager, ManagerConfig};
 use super::manifest::parse;
+use super::official::receipts_path;
 use super::programs::{LinkState, Linker, Request, SPOOFED_OFFICIAL, v3_places};
 use super::ui::{UiOp, UiSink};
-use crate::plugins::programs::tests::{Scratch, program_file, scratch, write_script};
+use crate::plugins::folders::{PinEntry, folder_id};
+use crate::plugins::official::tree_pinned;
+use crate::plugins::programs;
+use crate::plugins::programs::tests::{Scratch, program_file, programs_of, scratch, write_script};
+use crate::plugins::records::approval_hash;
 
 struct NoBrowser;
 
@@ -94,6 +99,30 @@ pub fn write_plugin(dir: &Path, text: &str, programs: &[&str]) {
     for program in programs {
         write_script(&dir.join("bin").join(program_file(program)), program);
     }
+}
+
+pub fn trust(bench: &Bench, id: &str, dir: &Path) {
+    let sha = "a".repeat(64);
+    let digest = tree_pinned(dir).unwrap().payload().to_owned();
+    let receipts = json!({ "version": 1, "plugins": { id: { "sha256": sha, "version": "", "digest": digest } } });
+    let path = receipts_path(&bench.data);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, receipts.to_string()).unwrap();
+    bench.manager.set_official_catalog(vec![PinEntry {
+        name: id.into(),
+        title: id.into(),
+        icon: "terminal.fill".into(),
+        version: String::new(),
+        sha256: sha,
+        trusted: Vec::new(),
+        preselected: false,
+        blurb: String::new(),
+        file: None,
+        url: None,
+        reserved_programs: Vec::new(),
+        example: None,
+        legacy_install: None,
+    }]);
 }
 
 fn tool(name: &str) -> String {
@@ -362,11 +391,23 @@ fn after_update_runs_once_per_version_and_only_for_official_copies() {
     assert_eq!(runs(&marks), 0, "third-party plugins never run afterUpdate");
     assert!(matches!(link(&first, true), Some(LinkState::Linked { .. })));
     linker.join_after_updates();
+    assert_eq!(runs(&marks), 0, "a copy without a receipt isn't official");
+    trust(&bench, "kit", &dir);
+    assert!(matches!(link(&first, true), Some(LinkState::Linked { .. })));
+    linker.join_after_updates();
     assert_eq!(runs(&marks), 1, "runs for the first official copy");
     link(&first, true);
     linker.join_after_updates();
     assert_eq!(runs(&marks), 1, "not again for the same version");
     let bumped = marking_plugin(&dir, "1.1.0", &marks);
+    link(&bumped, true);
+    linker.join_after_updates();
+    assert_eq!(
+        runs(&marks),
+        1,
+        "a copy that no longer matches its receipt runs nothing"
+    );
+    trust(&bench, "kit", &dir);
     assert!(
         matches!(link(&bumped, true), Some(LinkState::Linked { ref version, .. }) if version.starts_with("1.1.0-"))
     );
@@ -402,6 +443,14 @@ fn an_official_plugin_takes_over_its_v2_launcher_without_a_gap() {
     let refused = bench.manager.programs().link(request(false));
     assert_eq!(refused, Some(LinkState::Failed(SPOOFED_OFFICIAL.into())));
     assert_eq!(std::fs::read_link(&entry).unwrap(), old_target, "untouched");
+    let unproven = bench.manager.programs().link(request(true));
+    assert_eq!(unproven, Some(LinkState::Failed(SPOOFED_OFFICIAL.into())));
+    assert_eq!(
+        std::fs::read_link(&entry).unwrap(),
+        old_target,
+        "still untouched"
+    );
+    trust(&bench, "cli", &dir);
     let linked = bench.manager.programs().link(request(true));
     let Some(LinkState::Linked { linked, failed, .. }) = linked else {
         panic!("{linked:?}");
@@ -413,4 +462,53 @@ fn an_official_plugin_takes_over_its_v2_launcher_without_a_gap() {
         now.starts_with(bench.scratch.root.join("ProgramsV3").join("cli")),
         "{now:?}"
     );
+}
+
+#[test]
+fn relinking_checks_the_official_copy_again() {
+    let bench = bench();
+    let dir = bench.config.join("plugins").join("cli");
+    let text = programs_manifest("cli", "1.0.0", &tool("ardia"), r#","official":true"#);
+    write_plugin(&dir, &text, &["ardia"]);
+    trust(&bench, "cli", &dir);
+    let linked = bench.manager.programs().link(Request {
+        id: "cli".into(),
+        dir: dir.clone(),
+        manifest: parse(&text).unwrap(),
+        official: true,
+    });
+    assert!(
+        matches!(linked, Some(LinkState::Linked { .. })),
+        "{linked:?}"
+    );
+    write_script(&dir.join("bin").join(program_file("ardia")), "swapped");
+    assert_eq!(
+        bench.manager.programs().relink("cli"),
+        Ok(LinkState::Failed(SPOOFED_OFFICIAL.into()))
+    );
+}
+
+#[test]
+fn an_official_copy_that_changes_after_its_check_is_never_copied() {
+    let bench = bench();
+    let dir = bench.config.join("plugins").join("cli");
+    let text = programs_manifest("cli", "1.0.0", &tool("ardia"), r#","official":true"#);
+    write_plugin(&dir, &text, &["ardia"]);
+    let pinned = Arc::new(tree_pinned(&dir).unwrap());
+    write_script(&dir.join("bin").join(program_file("ardia")), "swapped");
+    let id = folder_id(&dir).unwrap();
+    let refused = programs::install_adopting(
+        "cli",
+        &dir,
+        &id,
+        &approval_hash(&text, &id),
+        Some("1.0.0"),
+        &programs_of(&["ardia"]),
+        &v3_places(bench.scratch.places.clone()),
+        None,
+        Some(pinned),
+    )
+    .unwrap_err();
+    assert!(refused.contains("doesn't match the download"), "{refused}");
+    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_err());
 }

@@ -52,6 +52,7 @@ fn install_cli(
         &programs_of(&["ardia"]),
         &s.places,
         Some(entry),
+        None,
     )
     .unwrap()
 }

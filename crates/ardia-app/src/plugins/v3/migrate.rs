@@ -50,7 +50,10 @@ pub fn carry_over(
         return Ok(Migration::NotApproved);
     }
     book.set(manifest, AccessToggle::Enabled, true)?;
-    book.set(manifest, AccessToggle::UiOverrides, false)?;
+    if let Err(problem) = book.set(manifest, AccessToggle::UiOverrides, false) {
+        let _ = book.turn_off(&manifest.id);
+        return Err(problem);
+    }
     ardia_telemetry::counts::count("plugin_v3_migrated");
     Ok(Migration::Migrated)
 }

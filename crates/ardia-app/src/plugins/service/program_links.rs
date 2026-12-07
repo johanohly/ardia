@@ -310,6 +310,7 @@ impl PluginService {
                         &job.programs,
                         &job.places,
                         job.adoption.as_ref(),
+                        None,
                     )
                 })
                 .and_then(|linked| {

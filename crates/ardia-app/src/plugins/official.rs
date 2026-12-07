@@ -822,6 +822,10 @@ pub enum PinnedRead {
 }
 
 impl Pinned {
+    pub fn payload(&self) -> &str {
+        &self.payload
+    }
+
     pub fn file(&self, relative: &str) -> Option<&PinnedFile> {
         self.files.get(relative)
     }
@@ -959,32 +963,40 @@ fn archive_payload(
     })
 }
 
-pub fn tree_payload_digest(root: &Path) -> Option<String> {
+pub fn tree_pinned(root: &Path) -> Option<Pinned> {
     let mut lines = Vec::new();
-    let mut pending = vec![PathBuf::new()];
+    let mut files = BTreeMap::new();
+    let mut pending = vec![String::new()];
     while let Some(relative) = pending.pop() {
         for entry in std::fs::read_dir(root.join(&relative)).ok()? {
             let entry = entry.ok()?;
-            let child = relative.join(entry.file_name());
-            let name = child.to_str()?.to_owned();
-            let meta = std::fs::symlink_metadata(root.join(&child)).ok()?;
+            let file_name = entry.file_name();
+            let leaf = file_name.to_str()?;
+            let name = if relative.is_empty() {
+                leaf.to_owned()
+            } else {
+                format!("{relative}/{leaf}")
+            };
+            let path = root.join(&name);
+            let meta = std::fs::symlink_metadata(&path).ok()?;
             if meta.is_dir() {
                 lines.push((name.clone(), format!("d {name}\n")));
-                pending.push(child);
+                pending.push(name);
             } else if meta.is_file() {
-                let digest = sha256_file(&root.join(&child))?;
-                let mode = if mode_of(&meta) & 0o111 != 0 {
-                    "755"
-                } else {
-                    "644"
-                };
+                let digest = sha256_file(&path)?;
+                let executable = mode_of(&meta) & 0o111 != 0;
+                let mode = if executable { "755" } else { "644" };
                 lines.push((name.clone(), format!("f {mode} {digest} {name}\n")));
+                files.insert(name, PinnedFile { digest, executable });
             } else {
                 return None;
             }
         }
     }
-    Some(digest_lines(lines))
+    Some(Pinned {
+        payload: digest_lines(lines),
+        files,
+    })
 }
 
 fn walk_tree(root: &Path, visit: &mut dyn FnMut(&Path, &std::fs::Metadata) -> bool) -> bool {

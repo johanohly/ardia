@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::discovery::read_manifest_text;
 use super::manifest::ManifestV3;
+use super::official::{read_receipts, trusted_copy};
 use super::program_decls::reserved_by;
 use crate::plugins::after_update::{self, Run};
 use crate::plugins::folders::{PinEntry, bundled_pin};
@@ -16,7 +17,6 @@ use crate::plugins::programs::{self, Places, Program, registry_refusal};
 use crate::plugins::records::approval_hash;
 
 pub const STORE: &str = "ProgramsV3";
-pub const LEGACY_STORE: &str = "Programs";
 pub const SPOOFED_OFFICIAL: &str = "it says it's one of Ardia's official plugins, but it isn't the copy Ardia's catalog pins, so its programs stay off PATH";
 pub const NO_FOLDER: &str = "its folder couldn't be read";
 pub const ADOPTION_BUSY: &str = "the old ardia install's installer kept its folder locked, so nothing changed; quit it and try again";
@@ -82,8 +82,8 @@ fn programs_of(manifest: &ManifestV3) -> Vec<Program> {
         .collect()
 }
 
-pub fn refusal(request: &Request, pin: &[PinEntry]) -> Option<String> {
-    if request.manifest.official && !request.official {
+pub fn refusal(request: &Request, official: bool, pin: &[PinEntry]) -> Option<String> {
+    if request.manifest.official && !official {
         return Some(SPOOFED_OFFICIAL.to_owned());
     }
     let claims = reserved_by(pin);
@@ -93,15 +93,14 @@ pub fn refusal(request: &Request, pin: &[PinEntry]) -> Option<String> {
         .programs
         .iter()
         .find_map(|program| {
-            registry_refusal(&claims, &program.name, &request.id, request.official).or_else(|| {
-                (program.claim
-                    && !(request.official && claims.get(&program.name) == Some(&request.id)))
-                .then(|| {
-                    format!(
-                        "{} can only claim a name Ardia's catalog keeps for it",
-                        program.name
-                    )
-                })
+            registry_refusal(&claims, &program.name, &request.id, official).or_else(|| {
+                (program.claim && !(official && claims.get(&program.name) == Some(&request.id)))
+                    .then(|| {
+                        format!(
+                            "{} can only claim a name Ardia's catalog keeps for it",
+                            program.name
+                        )
+                    })
             })
         })
 }
@@ -152,14 +151,6 @@ impl Linker {
         *self.catalog.write() = catalog;
     }
 
-    pub fn is_official(&self, id: &str) -> bool {
-        self.book
-            .lock()
-            .requests
-            .get(id)
-            .is_some_and(|request| request.official)
-    }
-
     fn begin(&self, id: &str) -> u64 {
         let mut book = self.book.lock();
         book.generation += 1;
@@ -192,28 +183,44 @@ impl Linker {
             return None;
         }
         let _serial = self.serial.lock();
-        let id = request.id.clone();
-        let generation = self.begin(&id);
         self.book
             .lock()
             .requests
-            .insert(id.clone(), request.clone());
-        let state = match self.link_now(&request, generation) {
+            .insert(request.id.clone(), request.clone());
+        Some(self.link_locked(&request))
+    }
+
+    fn link_locked(&self, request: &Request) -> LinkState {
+        let generation = self.begin(&request.id);
+        let state = match self.link_now(request, generation) {
             Ok(state) => state,
             Err(reason) => {
                 ardia_telemetry::counts::count("plugin_v3_programs_refused");
                 LinkState::Failed(reason)
             }
         };
-        Some(self.finish(&id, generation, state))
+        self.finish(&request.id, generation, state)
     }
 
     fn link_now(&self, request: &Request, generation: u64) -> Result<LinkState, String> {
-        if let Some(reason) = refusal(request, &self.catalog()) {
+        let catalog = self.catalog();
+        let pinned = request
+            .official
+            .then(|| {
+                trusted_copy(
+                    &catalog,
+                    &read_receipts(&self.data_dir),
+                    &request.id,
+                    &request.dir,
+                )
+            })
+            .flatten();
+        let official = pinned.is_some();
+        if let Some(reason) = refusal(request, official, &catalog) {
             return Err(reason);
         }
         let mut places = self.places()?;
-        if !request.official {
+        if !official {
             places.handoff = None;
         }
         let folder_id =
@@ -221,9 +228,8 @@ impl Linker {
         let text = read_manifest_text(&request.dir).ok_or(NO_FOLDER.to_owned())?;
         let approved = approval_hash(&text, &folder_id);
         let version = Some(request.manifest.version.as_str()).filter(|v| !v.is_empty());
-        let adoption = request
-            .official
-            .then(|| self.legacy_install(&request.id))
+        let adoption = official
+            .then(|| self.legacy_install(&request.id, &catalog))
             .flatten();
         let linked = programs::install_adopting(
             &request.id,
@@ -234,11 +240,12 @@ impl Linker {
             &programs_of(&request.manifest),
             &places,
             adoption.as_ref(),
+            pinned,
         )?;
         if linked.adoption == Adoption::Busy {
             return Err(ADOPTION_BUSY.into());
         }
-        if request.official {
+        if official {
             self.after_update(
                 request,
                 &places,
@@ -318,8 +325,7 @@ impl Linker {
         }
     }
 
-    fn legacy_install(&self, id: &str) -> Option<LegacyInstall> {
-        let catalog = self.catalog();
+    fn legacy_install(&self, id: &str, catalog: &[PinEntry]) -> Option<LegacyInstall> {
         let spec = catalog
             .iter()
             .find(|entry| entry.name == id)?
@@ -348,6 +354,7 @@ impl Linker {
     }
 
     pub fn relink(&self, id: &str) -> Result<LinkState, String> {
+        let _serial = self.serial.lock();
         let request = self
             .book
             .lock()
@@ -355,7 +362,7 @@ impl Linker {
             .get(id)
             .cloned()
             .ok_or("its programs aren't linked while it's off")?;
-        self.link(request).ok_or("it has no programs".to_owned())
+        Ok(self.link_locked(&request))
     }
 
     fn forget(&self, id: &str) {

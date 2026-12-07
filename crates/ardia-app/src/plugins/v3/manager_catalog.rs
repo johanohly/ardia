@@ -57,7 +57,7 @@ impl Manager {
             return None;
         }
         let dir = self.folder(id)?;
-        let official = self.is_verified_official(id);
+        let official = dir == self.official_root().join(id);
         self.programs.link(Request {
             id: id.to_owned(),
             dir,

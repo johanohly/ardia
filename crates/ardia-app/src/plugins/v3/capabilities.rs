@@ -177,7 +177,7 @@ pub(super) fn read_capabilities(value: Option<&Value>, problems: &mut Vec<String
     }
 }
 
-pub const PROGRAMS_DISCLOSURE: &str =
+const PROGRAMS_DISCLOSURE: &str =
     "so terminals, scripts and agents can run it even while Ardia is closed";
 
 pub fn programs_disclosure(programs: &[super::program_decls::ProgramDecl]) -> Option<String> {

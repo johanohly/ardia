@@ -1045,6 +1045,7 @@ fn stage(
     folder_id: &str,
     approved: &str,
     programs: &[Program],
+    pinned: Option<&Pinned>,
 ) -> Result<PathBuf, String> {
     let staged = plugin_store.join(format!(".stage-{}", unique_tag()));
     std::fs::DirBuilder::new()
@@ -1055,11 +1056,7 @@ fn stage(
         discard(&staged);
         Err(reason)
     };
-    let pinned = match official_pinned(folder, folder_id) {
-        Ok(pinned) => pinned,
-        Err(problem) => return refuse(problem),
-    };
-    if let Err(problem) = copy_tree(folder, &staged, "", pinned.as_deref()) {
+    if let Err(problem) = copy_tree(folder, &staged, "", pinned) {
         return refuse(problem);
     }
     if read_manifest(&staged).is_none_or(|text| approval_hash(&text, folder_id) != approved) {
@@ -1160,7 +1157,7 @@ pub fn install(
     places: &Places,
 ) -> Result<Linked, String> {
     install_adopting(
-        plugin, folder, folder_id, approved, version, programs, places, None,
+        plugin, folder, folder_id, approved, version, programs, places, None, None,
     )
 }
 
@@ -1174,6 +1171,7 @@ pub fn install_adopting(
     programs: &[Program],
     places: &Places,
     adoption: Option<&LegacyInstall>,
+    trusted: Option<std::sync::Arc<Pinned>>,
 ) -> Result<Linked, String> {
     let Some(_held) = plugin_lock(places, plugin) else {
         return Err("its program folder couldn't be locked".into());
@@ -1206,7 +1204,10 @@ pub fn install_adopting(
         .unwrap_or_default();
     rebuilt.sort();
     reusable.extend(rebuilt);
-    let pinned = official_pinned(folder, folder_id)?;
+    let pinned = match trusted {
+        Some(pinned) => Some(pinned),
+        None => official_pinned(folder, folder_id)?,
+    };
     let name = match reusable.iter().find(|n| {
         let candidate = plugin_store.join(n);
         if !holds_approved(&candidate, folder_id, approved, programs) || !leases_ready(&candidate) {
@@ -1230,7 +1231,14 @@ pub fn install_adopting(
             } else {
                 base
             };
-            let staged = stage(folder, &plugin_store, folder_id, approved, programs)?;
+            let staged = stage(
+                folder,
+                &plugin_store,
+                folder_id,
+                approved,
+                programs,
+                pinned.as_deref(),
+            )?;
             let target = plugin_store.join(&name);
             if std::fs::symlink_metadata(&target).is_ok()
                 || std::fs::rename(&staged, &target).is_err()

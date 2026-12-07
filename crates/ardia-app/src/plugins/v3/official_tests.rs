@@ -308,3 +308,37 @@ fn the_old_shell_install_is_adopted_into_the_v3_copy() {
         "{now:?}"
     );
 }
+
+#[test]
+fn an_update_whose_receipt_cant_be_written_puts_the_earlier_copy_back() {
+    let bench = bench();
+    let first = archive("1.0.0", "");
+    bench
+        .manager
+        .set_official_catalog(vec![entry(&first, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &saved(&bench, &first))
+        .unwrap();
+    let second = archive("1.1.0", "");
+    bench
+        .manager
+        .set_official_catalog(vec![entry(&second, None)]);
+    let blocker =
+        receipts_path(&bench.data).with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::create_dir_all(&blocker).unwrap();
+    let failed = bench
+        .manager
+        .install_official_archive("cli", &saved(&bench, &second))
+        .unwrap_err();
+    assert!(failed.contains("couldn't record"), "{failed}");
+    let root = bench.manager.official_root();
+    let kept = std::fs::read_to_string(root.join("cli/plugin.json")).unwrap();
+    assert!(kept.contains(r#""version":"1.0.0""#), "{kept}");
+    assert_eq!(read_receipts(&bench.data)["cli"].version, "1.0.0");
+    let leftovers: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    assert_eq!(leftovers, vec!["cli"]);
+}

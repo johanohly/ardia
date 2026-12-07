@@ -6,7 +6,7 @@ use ardia_ui::chrome_slots::{Composition, MAX_PANEL_TITLE_BYTES, SlotId};
 pub use super::capabilities::Capabilities;
 use super::capabilities::read_capabilities;
 use super::contributions::{self, Contributions};
-use super::program_decls::{self, Metadata, TelemetryDisclosure};
+use super::program_decls::{self, TelemetryDisclosure};
 
 pub const MANIFEST_VERSION: i64 = 3;
 pub const MANIFEST_FILE: &str = "plugin.json";
@@ -457,11 +457,7 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         }
     };
     let mut problems = reader.problems;
-    let Metadata {
-        official,
-        always_on,
-        telemetry,
-    } = program_decls::read_metadata(&doc, &mut problems);
+    let metadata = program_decls::read_metadata(&doc, &mut problems);
     let capabilities = read_capabilities(doc.get("capabilities"), &mut problems);
     let empty = Map::new();
     let contributes = match doc.get("contributes") {
@@ -479,11 +475,7 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
     let contributions = contributions::read(contributes, &mut problems);
     program_decls::check(
         &id,
-        &Metadata {
-            official,
-            always_on,
-            telemetry: telemetry.clone(),
-        },
+        &metadata,
         &contributions.programs,
         capabilities.programs,
         &mut problems,
@@ -541,9 +533,9 @@ pub fn parse(text: &str) -> Result<ManifestV3, Vec<String>> {
         shortcuts,
         commands,
         contributions,
-        official,
-        always_on,
-        telemetry,
+        official: metadata.official,
+        always_on: metadata.always_on,
+        telemetry: metadata.telemetry,
     })
 }
 
