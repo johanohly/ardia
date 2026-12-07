@@ -54,6 +54,7 @@ impl Manager {
     pub(super) fn link_programs(&self, id: &str) -> Option<LinkState> {
         let manifest = self.manifest(id)?;
         if manifest.contributions.programs.is_empty() {
+            self.programs.unlink(id, false);
             return None;
         }
         let dir = self.folder(id)?;

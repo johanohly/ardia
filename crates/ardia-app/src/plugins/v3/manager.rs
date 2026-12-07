@@ -495,6 +495,7 @@ impl Manager {
     fn start_or_retire(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let started = self.enable_locked(id);
         if started.is_err() || !self.is_running(id) {
+            self.unlink_programs(id, false);
             self.retire_leftovers(id);
         }
         started

@@ -373,12 +373,12 @@ impl Linker {
     }
 
     pub fn unlink(&self, id: &str, uninstalled: bool) {
+        let _serial = self.serial.lock();
         let had = self.book.lock().requests.contains_key(id);
         self.forget(id);
         let Ok(places) = self.places() else {
             return;
         };
-        let _serial = self.serial.lock();
         if !had && !places.plugin_store(id).exists() {
             return;
         }

@@ -512,3 +512,30 @@ fn an_official_copy_that_changes_after_its_check_is_never_copied() {
     assert!(refused.contains("doesn't match the download"), "{refused}");
     assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_err());
 }
+
+#[test]
+fn reloading_without_programs_withdraws_the_earlier_launcher() {
+    let bench = bench();
+    let dir = bench.data.join("Plugins").join("tool");
+    write_plugin(
+        &dir,
+        &programs_manifest("tool", "1.0.0", &tool("tool"), ""),
+        &["tool"],
+    );
+    enable(&bench.manager, "tool");
+    let entry = launcher(&bench.scratch, "tool");
+    assert!(std::fs::symlink_metadata(&entry).is_ok());
+
+    std::fs::write(dir.join("main.js"), "export function activate() {}").unwrap();
+    let plain = r#"{"manifest":3,"id":"tool","name":"tool","version":"2.0.0","main":"main.js","capabilities":{}}"#;
+    std::fs::write(dir.join("plugin.json"), plain).unwrap();
+    bench.manager.discover();
+    bench
+        .manager
+        .set_grant("tool", AccessToggle::Enabled, true)
+        .unwrap();
+    bench.manager.reload("tool").unwrap();
+    assert!(bench.manager.is_running("tool"));
+    assert!(std::fs::symlink_metadata(&entry).is_err());
+    assert!(bench.manager.programs().relink("tool").is_err());
+}
