@@ -3,6 +3,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::capabilities::Capabilities;
+use super::contributions::Contributions;
 use super::grants::GrantBook;
 use super::manifest::ManifestV3;
 use crate::plugins::folders::{BUNDLED_FOLDER_ID, OFFICIAL_FOLDER, PinEntry};
@@ -34,41 +36,81 @@ fn within_legacy(legacy_text: &str, manifest: &ManifestV3) -> bool {
     let Ok(legacy) = serde_json::from_str::<Value>(legacy_text) else {
         return false;
     };
-    let caps = &manifest.capabilities;
-    if caps.fs.is_some()
-        || caps.net.is_some()
-        || caps.tabs
-        || caps.browser
-        || caps.cdp
-        || caps.secrets
-        || caps.clipboard
-        || caps.worker
-        || caps.shortcuts
-        || caps.extensions
-        || caps.scripts.is_some()
+    let Capabilities {
+        process: _,
+        fs,
+        net,
+        tabs,
+        browser,
+        cdp,
+        secrets,
+        clipboard,
+        worker,
+        shortcuts,
+        chrome,
+        ui_overrides,
+        window_root,
+        tab_viewport,
+        webview,
+        private_windows,
+        extensions,
+        scripts,
+        programs: caps_programs,
+    } = &manifest.capabilities;
+    if fs.is_some()
+        || net.is_some()
+        || *tabs
+        || *browser
+        || *cdp
+        || *secrets
+        || *clipboard
+        || *worker
+        || *shortcuts
+        || *chrome
+        || *ui_overrides
+        || *window_root
+        || *tab_viewport
+        || !webview.is_empty()
+        || *private_windows
+        || *extensions
+        || scripts.is_some()
     {
         return false;
     }
-    let contrib = &manifest.contributions;
-    if !contrib.extensions.is_empty()
-        || !contrib.scripts.is_empty()
-        || !contrib.styles.is_empty()
-        || !contrib.themes.is_empty()
+    if !manifest.docks.is_empty()
+        || !manifest.slots.is_empty()
+        || !manifest.shortcuts.is_empty()
+        || !manifest.commands.is_empty()
+    {
+        return false;
+    }
+    let Contributions {
+        extensions: contrib_extensions,
+        scripts: contrib_scripts,
+        styles,
+        themes,
+        programs,
+    } = &manifest.contributions;
+    if !contrib_extensions.is_empty()
+        || !contrib_scripts.is_empty()
+        || !styles.is_empty()
+        || !themes.is_empty()
     {
         return false;
     }
     let v2_programs: BTreeSet<&str> = legacy
-        .get("programs")
+        .get("contributes")
+        .and_then(|contributes| contributes.get("programs"))
+        .or_else(|| legacy.get("programs"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|item| item.get("name").and_then(Value::as_str))
         .collect();
-    if caps.programs && v2_programs.is_empty() {
+    if *caps_programs && v2_programs.is_empty() {
         return false;
     }
-    contrib
-        .programs
+    programs
         .iter()
         .all(|program| v2_programs.contains(program.name.as_str()))
 }
