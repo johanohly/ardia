@@ -22,11 +22,13 @@ pub mod pillars_shared;
 pub mod program_decls;
 pub mod programs;
 pub mod scripts;
+pub mod settings_route;
 pub mod staging;
 pub mod style_shim;
 pub mod themes;
 pub mod ui;
 pub mod url_match;
+pub mod verified_source;
 pub mod webkit_bridge;
 
 #[cfg(test)]
@@ -47,6 +49,10 @@ mod inflight_tests;
 mod late_tests;
 #[cfg(all(test, unix))]
 mod official_guard_tests;
+#[cfg(all(test, unix))]
+mod official_repair_tests;
+#[cfg(all(test, unix))]
+mod official_trust_tests;
 #[cfg(test)]
 mod pillars_tests;
 #[cfg(test)]

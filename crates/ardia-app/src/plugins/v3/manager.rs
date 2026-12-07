@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ardia_shell::{DirectorySource, RuntimeConfig, ShellRuntime, ThemePalette};
+use ardia_shell::{RuntimeConfig, ShellRuntime, ThemePalette};
 use ardia_telemetry::plugins_v3::{self as telemetry, Event, Failure, Timing};
 use ardia_ui::plugins::disclosure::AccessToggle;
 use ardia_ui::shell_widgets::{WidgetPolicy, plugin_widgets};
@@ -32,6 +32,9 @@ mod ops;
 
 #[path = "manager_catalog.rs"]
 mod catalog;
+
+#[path = "manager_delivery.rs"]
+mod delivery;
 
 pub use ops::theme_info;
 
@@ -78,6 +81,8 @@ pub struct Manager {
     cdp_routes: Arc<host::cdp::Routes>,
     pillar_shared: Arc<pillars::Shared>,
     programs: Arc<super::programs::Linker>,
+    official_installs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    official_transport: Mutex<Option<Arc<dyn crate::plugins::official::Download>>>,
 }
 
 struct WorkGuard(Arc<Manager>);
@@ -108,6 +113,10 @@ impl Manager {
             &config.data_dir,
             config.isolated,
         ));
+        let official_transport = (!config.isolated).then(|| {
+            Arc::new(crate::plugins::official::HttpDownload)
+                as Arc<dyn crate::plugins::official::Download>
+        });
         Arc::new(Manager {
             config,
             env,
@@ -123,6 +132,8 @@ impl Manager {
             cdp_routes: Arc::default(),
             pillar_shared,
             programs,
+            official_installs: Mutex::new(BTreeMap::new()),
+            official_transport: Mutex::new(official_transport),
         })
     }
 
@@ -180,6 +191,7 @@ impl Manager {
         }
         self.watch_folders();
         self.env.changed();
+        self.upgrade_legacy_officials();
     }
 
     pub fn profiles_changed(&self) {
@@ -327,9 +339,7 @@ impl Manager {
                 .map_err(|problems| problems.join("; "))?;
             (entry.found.dir.clone(), entry.found.source, manifest)
         };
-        if let Some(problem) = self.official_runtime_problem(id, &dir, manifest.official) {
-            return Err(problem);
-        }
+        let (manifest, modules_source) = self.runtime_source(id, &dir, manifest)?;
         let effective = {
             let book = self.book.lock();
             let grants = book
@@ -384,7 +394,7 @@ impl Manager {
                 Vec::new()
             },
         });
-        let mut config = RuntimeConfig::new(Arc::new(DirectorySource::new(dir.clone())))
+        let mut config = RuntimeConfig::new(modules_source)
             .widgets(Arc::new(widgets))
             .carry(crate::counted::stamp, crate::counted::deliver_stamped);
         config.thread_name = format!("ardia-plugin-{id}");

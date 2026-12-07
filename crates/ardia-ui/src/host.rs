@@ -1077,6 +1077,23 @@ pub trait UiHost: Send + Sync + 'static {
         let _ = (name, command);
     }
 
+    fn plugin_removal_identity(
+        &self,
+        name: &str,
+    ) -> Option<crate::plugins::model::RemovalIdentity> {
+        self.plugins()?.removal_identity(name)
+    }
+
+    fn remove_confirmed_plugin(
+        &self,
+        name: &str,
+        confirmed: &crate::plugins::model::RemovalIdentity,
+    ) -> crate::plugins::model::PluginRemoval {
+        self.plugins()
+            .map(|plugins| plugins.remove_plugin(name, confirmed))
+            .unwrap_or_default()
+    }
+
     fn install_official_plugin(
         &self,
         name: String,

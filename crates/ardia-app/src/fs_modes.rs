@@ -11,6 +11,12 @@ pub const NO_FOLLOW: i32 = 1;
 #[cfg(not(unix))]
 pub const NO_WAIT: i32 = 2;
 
+pub const KEEPS_EXECUTE_BITS: bool = cfg!(unix);
+
+pub fn pinned_executable(raw_mode: u64, keeps_execute_bits: bool) -> bool {
+    keeps_execute_bits && raw_mode & 0o111 != 0
+}
+
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 

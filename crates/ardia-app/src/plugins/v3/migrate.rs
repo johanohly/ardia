@@ -44,6 +44,19 @@ pub fn legacy_approved(data_dir: &Path, catalog: &[PinEntry], name: &str) -> boo
     })
 }
 
+pub fn legacy_installed(data_dir: &Path, name: &str) -> bool {
+    let store = Store::new(data_dir.join(OFFICIAL_FOLDER));
+    store
+        .active_sha(name)
+        .is_some_and(|sha| store.verified_copy(name, &sha, true).is_ok())
+}
+
+pub fn legacy_enabled(data_dir: &Path, name: &str) -> bool {
+    read_records(data_dir)
+        .remove(name)
+        .is_some_and(|record| record.enabled)
+}
+
 pub fn carry_over(
     book: &mut GrantBook,
     manifest: &ManifestV3,

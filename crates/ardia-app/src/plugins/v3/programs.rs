@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::discovery::read_manifest_text;
 use super::manifest::{self, ManifestV3};
-use super::official::{read_receipts, trusted_copy};
+use super::official::{TAMPERED_OFFICIAL, read_receipts, trusted_copy};
 use super::program_decls::reserved_by;
 use crate::plugins::after_update::{self, Run};
 use crate::plugins::folders::{PinEntry, bundled_pin};
@@ -207,28 +207,34 @@ impl Linker {
             Ok(state) => state,
             Err(reason) => {
                 ardia_telemetry::counts::count("plugin_v3_programs_refused");
+                if reason == TAMPERED_OFFICIAL || reason == SPOOFED_OFFICIAL {
+                    self.withdraw_untrusted(&request.id);
+                }
                 LinkState::Failed(reason)
             }
         };
         self.finish(&request.id, generation, state)
     }
 
+    fn withdraw_untrusted(&self, id: &str) {
+        if let Ok(places) = self.places() {
+            programs::withdraw(id, &places, false);
+        }
+    }
+
     fn link_now(&self, request: &Request, generation: u64) -> Result<LinkState, String> {
         let catalog = self.catalog();
-        let pinned = request
-            .official
-            .then(|| {
-                trusted_copy(
-                    &catalog,
-                    &read_receipts(&self.data_dir),
-                    &request.id,
-                    &request.dir,
-                )
-            })
+        let receipts = read_receipts(&self.data_dir);
+        let receipted = receipts.contains_key(&request.id);
+        let pinned = (request.official || request.manifest.official || receipted)
+            .then(|| trusted_copy(&catalog, &receipts, &request.id, &request.dir))
             .flatten();
         let official = pinned.is_some();
         if let Some(reason) = refusal(request, official, &catalog) {
             return Err(reason);
+        }
+        if receipted && !official {
+            return Err(TAMPERED_OFFICIAL.to_owned());
         }
         let mut places = self.places()?;
         if !official {
@@ -331,7 +337,11 @@ impl Linker {
             steps,
             environment: after_update::child_environment(places, &self.data_dir, None),
             places: places.clone(),
-            trusted: Box::new(move |folder| programs::still_pinned(folder, &pinned)),
+            trusted: Box::new({
+                let pinned = Arc::clone(&pinned);
+                move |folder| programs::still_pinned(folder, &pinned)
+            }),
+            pinned: Some(pinned),
             still_asked: Box::new(move || {
                 book.lock()
                     .states

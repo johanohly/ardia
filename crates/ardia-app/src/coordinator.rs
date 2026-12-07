@@ -4031,6 +4031,17 @@ impl ClosingPages {
     }
 }
 
+fn plugin_route<'a>(
+    v3: Option<&'a Arc<crate::plugins::v3::Manager>>,
+    legacy: Option<&'a crate::plugins::PluginService>,
+) -> crate::plugins::v3::settings_route::Route<'a> {
+    crate::plugins::v3::settings_route::Route {
+        v3,
+        legacy: legacy
+            .map(|service| service as &dyn crate::plugins::v3::settings_route::LegacyPlugins),
+    }
+}
+
 fn same_tabs(left: &[TabId], right: &[TabId]) -> bool {
     let left: HashSet<&TabId> = left.iter().collect();
     let right: HashSet<&TabId> = right.iter().collect();
@@ -6063,31 +6074,40 @@ impl UiHost for AppCoordinator {
     }
 
     fn plugin_detail(&self, name: &str) -> Option<ardia_ui::host::PluginDetail> {
-        self.plugins.lock().clone()?.settings_detail(name)
+        let (v3, legacy) = (self.plugins_v3(), self.plugin_service());
+        plugin_route(v3.as_ref(), legacy.as_deref()).detail(name)
+    }
+
+    fn plugin_removal_identity(
+        &self,
+        name: &str,
+    ) -> Option<ardia_ui::plugins::model::RemovalIdentity> {
+        let (v3, legacy) = (self.plugins_v3(), self.plugin_service());
+        plugin_route(v3.as_ref(), legacy.as_deref()).removal_identity(name)
+    }
+
+    fn remove_confirmed_plugin(
+        &self,
+        name: &str,
+        confirmed: &ardia_ui::plugins::model::RemovalIdentity,
+    ) -> ardia_ui::plugins::model::PluginRemoval {
+        let (v3, legacy) = (self.plugins_v3(), self.plugin_service());
+        let removal = plugin_route(v3.as_ref(), legacy.as_deref()).remove(name, confirmed);
+        self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+        removal
     }
 
     fn plugin_command(&self, name: &str, command: ardia_ui::host::PluginCommand) {
         let Some(service) = self.plugins.lock().clone() else {
             return;
         };
-        if command == ardia_ui::host::PluginCommand::Remove
-            && let Some(manager) = self
-                .plugins_v3()
-                .filter(|manager| manager.official_receipt(name).is_some())
-        {
-            match manager.uninstall_official(name) {
-                Ok(()) => ardia_telemetry::counts::count("plugin_removals"),
-                Err(problem) => {
-                    log::warn!(target: "ardia_app::plugins::v3", "{name} wasn't removed: {problem}")
-                }
-            }
-            self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
-            return;
-        }
         match command {
             ardia_ui::host::PluginCommand::Restart => service.restart_plugin(name),
             ardia_ui::host::PluginCommand::Remove => {
-                if service.remove_plugin(name) {
+                let removed = self
+                    .plugin_removal_identity(name)
+                    .is_some_and(|identity| self.remove_confirmed_plugin(name, &identity).removed);
+                if removed {
                     ardia_telemetry::counts::count("plugin_removals");
                 }
             }
@@ -6126,6 +6146,9 @@ impl UiHost for AppCoordinator {
     }
 
     fn cancel_official_install(&self, name: String) {
+        if let Some(manager) = self.plugins_v3() {
+            manager.cancel_official_install(&name);
+        }
         if let Some(service) = self.plugin_service() {
             service.cancel_official_install(&name);
         }
@@ -6140,9 +6163,8 @@ impl UiHost for AppCoordinator {
     }
 
     fn linked_programs(&self, plugin: String) -> Vec<ardia_ui::host::LinkedProgram> {
-        self.plugin_service()
-            .map(|service| service.linked_programs(&plugin))
-            .unwrap_or_default()
+        let (v3, legacy) = (self.plugins_v3(), self.plugin_service());
+        plugin_route(v3.as_ref(), legacy.as_deref()).linked_programs(&plugin)
     }
 
     fn plugins(&self) -> Option<Arc<dyn ardia_ui::plugins::PluginHost>> {

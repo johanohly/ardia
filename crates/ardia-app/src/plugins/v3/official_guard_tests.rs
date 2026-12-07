@@ -38,6 +38,7 @@ fn a_file_changed_after_unpacking_never_reaches_the_plugins_folder_or_a_receipt(
         root: &root,
         entry: &pinned,
         limits: Limits::default(),
+        cancel: Arc::default(),
     };
     let poisoned = install_archive_checked(&package, &saved(&bench, &good), &|stage| {
         std::fs::write(stage.join("bin/ardia"), "#!/bin/sh\necho poisoned\n").unwrap();

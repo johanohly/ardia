@@ -492,7 +492,11 @@ impl PluginService {
                 cli_home.as_deref(),
             ),
             places: job.places.clone(),
-            trusted: Box::new(move |folder| programs::still_pinned(folder, &pinned)),
+            trusted: Box::new({
+                let pinned = std::sync::Arc::clone(&pinned);
+                move |folder| programs::still_pinned(folder, &pinned)
+            }),
+            pinned: Some(pinned),
             still_asked: Box::new(move || {
                 me.upgrade().is_some_and(|service| {
                     service

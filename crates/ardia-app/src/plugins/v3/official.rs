@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +10,8 @@ use super::grants::GRANTS_FOLDER;
 use super::manifest::{self, ManifestV3};
 use crate::plugins::folders::PinEntry;
 use crate::plugins::official::{
-    self as legacy, Download, Limits, Pinned, discard, snapshot, tree_pinned, unpack_pinned,
+    self as legacy, CANCELLED, Download, Limits, Pinned, discard, snapshot, tree_pinned,
+    unpack_pinned,
 };
 
 pub const RECEIPTS_FILE: &str = "official.json";
@@ -22,6 +23,7 @@ pub const TAMPERED_OFFICIAL: &str = "its official copy changed after Ardia insta
 pub const NOT_OURS: &str = "isn't an official plugin Ardia installed";
 pub const CHANGED_WHILE_UNPACKED: &str =
     "its files changed while Ardia unpacked them, so the copy was thrown away";
+pub const OWNER_CHANGED: &str = "its official copy changed hands while Ardia unpacked the new one, so nothing was replaced; try again";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -110,6 +112,13 @@ pub fn trusted_copy(
     (pinned.payload() == receipt.digest).then(|| Arc::new(pinned))
 }
 
+pub fn intact_copy(receipts: &BTreeMap<String, Receipt>, id: &str, dir: &Path) -> bool {
+    receipts.get(id).is_some_and(|receipt| {
+        dir.file_name().is_some_and(|name| name == id)
+            && tree_pinned(dir).is_some_and(|pinned| pinned.payload() == receipt.digest)
+    })
+}
+
 pub fn verified_manifest(
     catalog: &[PinEntry],
     receipts: &BTreeMap<String, Receipt>,
@@ -166,6 +175,17 @@ fn checked_manifest(bytes: &[u8], name: &str) -> Result<ManifestV3, String> {
     Ok(parsed)
 }
 
+fn place_first(stage: &Path, target: &Path) -> Result<(), String> {
+    if crate::library_actions::exclusive_rename_path(stage, target) {
+        return Ok(());
+    }
+    Err(if std::fs::symlink_metadata(target).is_ok() {
+        FOLDER_TAKEN.to_owned()
+    } else {
+        "the new copy couldn't be put in place".to_owned()
+    })
+}
+
 fn swap_in(stage: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
     let parked = target.with_file_name(format!(
         ".{}.previous-{}",
@@ -201,6 +221,16 @@ pub struct Package<'a> {
     pub root: &'a Path,
     pub entry: &'a PinEntry,
     pub limits: Limits,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Package<'_> {
+    fn go_on(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED.to_owned());
+        }
+        Ok(())
+    }
 }
 
 pub fn install_archive(package: &Package<'_>, archive: &Path) -> Result<Installed, String> {
@@ -242,9 +272,11 @@ fn install_with_scratch(
             &entry.sha256[..12.min(entry.sha256.len())]
         ));
     }
+    package.go_on()?;
     let receipts = read_receipts(package.data_dir);
+    let owned = receipts.get(&entry.name).cloned();
     let target = package.root.join(&entry.name);
-    if std::fs::symlink_metadata(&target).is_ok() && !receipts.contains_key(&entry.name) {
+    if std::fs::symlink_metadata(&target).is_ok() && owned.is_none() {
         return Err(FOLDER_TAKEN.into());
     }
     std::fs::create_dir_all(package.root)
@@ -255,11 +287,24 @@ fn install_with_scratch(
     let mut file = held.file;
     let staged = std::fs::create_dir(&stage)
         .map_err(|error| format!("its folder couldn't be made ({error})"))
-        .and_then(|()| unpack_pinned(&mut file, &entry.name, &stage, scratch, &package.limits))
+        .and_then(|()| {
+            unpack_pinned(
+                &mut file,
+                &entry.name,
+                &stage,
+                scratch,
+                &package.limits,
+                &|| package.cancel.load(Ordering::Acquire),
+            )
+        })
         .and_then(|found| {
             let parsed = checked_manifest(&found.manifest, &entry.name)?;
             unpacked(&stage);
             matches_archive(&stage, &found.pinned)?;
+            package.go_on()?;
+            if read_receipts(package.data_dir).get(&entry.name) != owned.as_ref() {
+                return Err(OWNER_CHANGED.to_owned());
+            }
             Ok((parsed, found.pinned))
         });
     let (parsed, pinned) = match staged {
@@ -269,7 +314,12 @@ fn install_with_scratch(
             return Err(problem);
         }
     };
-    let parked = match swap_in(&stage, &target) {
+    let placed = if owned.is_some() && std::fs::symlink_metadata(&target).is_ok() {
+        swap_in(&stage, &target)
+    } else {
+        place_first(&stage, &target).map(|()| None)
+    };
+    let parked = match placed {
         Ok(parked) => parked,
         Err(problem) => {
             discard(&stage);
@@ -324,21 +374,21 @@ pub fn download(package: &Package<'_>, transport: &dyn Download) -> Result<Downl
     let (Some(url), Some(file)) = (entry.url.as_deref(), entry.file.as_deref()) else {
         return Err(NOT_FOR_PLATFORM.into());
     };
+    package.go_on()?;
     let scratch = scratch_in(package.data_dir)?;
     let downloaded = Downloaded {
         archive: scratch.join(file),
         scratch,
     };
-    let cancel = Arc::new(AtomicBool::new(false));
-    transport
-        .download(
-            url,
-            &downloaded.archive,
-            &cancel,
-            &mut |_, _| {},
-            &package.limits,
-        )
-        .map_err(|failure| failure.detail)?;
+    let fetched = transport.download(
+        url,
+        &downloaded.archive,
+        &package.cancel,
+        &mut |_, _| {},
+        &package.limits,
+    );
+    package.go_on()?;
+    fetched.map_err(|failure| failure.detail)?;
     Ok(downloaded)
 }
 

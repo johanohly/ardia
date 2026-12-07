@@ -1637,10 +1637,7 @@ fn remove_plugin(
     let title = detail.title.clone();
     let consent = ardia_telemetry::counts::consent_in_scope();
     view.extras.removal_notes.remove(&name);
-    let confirmed = view
-        .host
-        .plugins()
-        .and_then(|plugins| plugins.removal_identity(&name));
+    let confirmed = view.host.plugin_removal_identity(&name);
     let answer = view
         .host
         .confirm_attached(window, cx, removal_question(&detail));
@@ -1651,15 +1648,15 @@ fn remove_plugin(
         }
         let _ = this.update(cx, |view, cx| {
             let removal = match (view.host.plugins(), &confirmed) {
-                (Some(plugins), Some(confirmed)) => {
-                    let removal = plugins.remove_plugin(&name, confirmed);
+                (_, Some(confirmed)) => {
+                    let removal = view.host.remove_confirmed_plugin(&name, confirmed);
                     if removal.removed {
                         ardia_telemetry::counts::add_for(consent.as_ref(), "plugin_removals", 1);
                     }
                     removal
                 }
                 (Some(_), None) => crate::plugins::model::PluginRemoval::default(),
-                (None, _) => {
+                (None, None) => {
                     view.host.plugin_command(&name, PluginCommand::Remove);
                     crate::plugins::model::PluginRemoval {
                         removed: true,
