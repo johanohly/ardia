@@ -215,12 +215,18 @@ impl Manager {
 
     pub fn uninstall_official(self: &Arc<Self>, name: &str) -> Result<(), String> {
         let _serial = self.lifecycle.lock();
+        self.cancel_official_install(name);
         if !official::read_receipts(&self.config.data_dir).contains_key(name) {
             return Err(format!("{name} {NOT_OURS}"));
         }
         self.disable_locked(name);
+        let folder = self.official_root().join(name);
+        if let Err(problem) = std::fs::remove_dir_all(&folder)
+            && problem.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("couldn't remove {}: {problem}", folder.display()));
+        }
         official::forget_receipt(&self.config.data_dir, name)?;
-        crate::plugins::official::discard(&self.official_root().join(name));
         if let Err(problem) = self.book.lock().forget(name) {
             log::warn!(target: "ardia_app::plugins::v3", "{name}'s access couldn't be forgotten: {problem}");
         }
