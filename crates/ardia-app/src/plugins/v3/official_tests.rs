@@ -97,7 +97,7 @@ pub fn record_v2(data: &Path, approved: &str) {
 }
 
 pub fn install_v2(bench: &Bench) -> String {
-    let text = r#"{"name":"cli","version":"1.0.0","official":true}"#;
+    let text = r#"{"name":"cli","version":"1.0.0","official":true,"programs":[{"name":"ardia"}]}"#;
     let bytes = gz(&tar(&[
         Entry {
             path: "cli/",
@@ -318,6 +318,25 @@ fn a_v2_approval_carries_over_once_and_only_to_a_verified_official_copy() {
         bench.manager.migrate_official_v2("cli").unwrap(),
         Migration::TurnedOff
     );
+}
+
+#[test]
+fn v2_approval_never_silently_grants_new_v3_capabilities() {
+    let bench = bench();
+    let expanded = archive("1.0.0", r#","net":["https://api.example.com"]"#);
+    bench
+        .manager
+        .set_official_catalog(vec![entry(&expanded, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &saved(&bench, &expanded))
+        .unwrap();
+    approve_v2(&bench);
+    assert!(matches!(
+        bench.manager.migrate_official_v2("cli").unwrap(),
+        Migration::NeedsReview(_)
+    ));
+    assert!(!bench.manager.is_running("cli"));
 }
 
 #[test]

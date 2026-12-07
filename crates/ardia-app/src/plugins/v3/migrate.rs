@@ -1,4 +1,7 @@
+use std::collections::BTreeSet;
 use std::path::Path;
+
+use serde_json::Value;
 
 use super::grants::GrantBook;
 use super::manifest::ManifestV3;
@@ -20,28 +23,92 @@ pub enum Migration {
     NeedsReview(String),
 }
 
-pub fn legacy_approved(data_dir: &Path, catalog: &[PinEntry], name: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyApproval {
+    NotApproved,
+    ScopeExpanded,
+    Approved,
+}
+
+fn within_legacy(legacy_text: &str, manifest: &ManifestV3) -> bool {
+    let Ok(legacy) = serde_json::from_str::<Value>(legacy_text) else {
+        return false;
+    };
+    let caps = &manifest.capabilities;
+    if caps.fs.is_some()
+        || caps.net.is_some()
+        || caps.tabs
+        || caps.browser
+        || caps.cdp
+        || caps.secrets
+        || caps.clipboard
+        || caps.worker
+        || caps.shortcuts
+        || caps.extensions
+        || caps.scripts.is_some()
+    {
+        return false;
+    }
+    let contrib = &manifest.contributions;
+    if !contrib.extensions.is_empty()
+        || !contrib.scripts.is_empty()
+        || !contrib.styles.is_empty()
+        || !contrib.themes.is_empty()
+    {
+        return false;
+    }
+    let v2_programs: BTreeSet<&str> = legacy
+        .get("programs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("name").and_then(Value::as_str))
+        .collect();
+    if caps.programs && v2_programs.is_empty() {
+        return false;
+    }
+    contrib
+        .programs
+        .iter()
+        .all(|program| v2_programs.contains(program.name.as_str()))
+}
+
+pub fn legacy_approval(
+    data_dir: &Path,
+    catalog: &[PinEntry],
+    name: &str,
+    manifest: &ManifestV3,
+) -> LegacyApproval {
     let Some(approved) = read_records(data_dir)
         .remove(name)
         .filter(|record| record.enabled)
         .and_then(|record| record.approved)
     else {
-        return false;
+        return LegacyApproval::NotApproved;
     };
     let Some(entry) = catalog.iter().find(|entry| entry.name == name) else {
-        return false;
+        return LegacyApproval::NotApproved;
     };
     let store = Store::new(data_dir.join(OFFICIAL_FOLDER));
     let Some(sha) = store.active_sha(name).filter(|sha| entry.trusts(sha)) else {
-        return false;
+        return LegacyApproval::NotApproved;
     };
     let Ok(copy) = store.verified_copy(name, &sha, true) else {
-        return false;
+        return LegacyApproval::NotApproved;
     };
-    read_manifest_text(&copy.path).is_some_and(|text| {
-        approved == approval_hash(&text, &folder_id(&sha))
-            || approved == approval_hash(&text, BUNDLED_FOLDER_ID)
-    })
+    let Some(text) = read_manifest_text(&copy.path) else {
+        return LegacyApproval::NotApproved;
+    };
+    let matches_record = approved == approval_hash(&text, &folder_id(&sha))
+        || approved == approval_hash(&text, BUNDLED_FOLDER_ID);
+    if !matches_record {
+        return LegacyApproval::NotApproved;
+    }
+    if within_legacy(&text, manifest) {
+        LegacyApproval::Approved
+    } else {
+        LegacyApproval::ScopeExpanded
+    }
 }
 
 pub fn legacy_installed(data_dir: &Path, name: &str) -> bool {
@@ -61,7 +128,7 @@ pub fn carry_over(
     book: &mut GrantBook,
     manifest: &ManifestV3,
     verified_official: bool,
-    legacy_approved: bool,
+    legacy: LegacyApproval,
 ) -> Result<Migration, String> {
     if !verified_official {
         return Ok(Migration::NeedsReview(NOT_OFFICIAL.to_owned()));
@@ -77,8 +144,12 @@ pub fn carry_over(
         }
         _ => {}
     }
-    if !legacy_approved {
-        return Ok(Migration::NotApproved);
+    match legacy {
+        LegacyApproval::NotApproved => return Ok(Migration::NotApproved),
+        LegacyApproval::ScopeExpanded => {
+            return Ok(Migration::NeedsReview(CHANGED_SINCE.to_owned()));
+        }
+        LegacyApproval::Approved => {}
     }
     book.migrate_official_grant(manifest)?;
     ardia_telemetry::counts::count("plugin_v3_migrated");

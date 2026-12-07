@@ -178,7 +178,11 @@ impl Manager {
             .filter(|verified| verified.capability_hash() == discovered.capability_hash());
         let verified = snapshot.is_some();
         let manifest = snapshot.unwrap_or(discovered);
-        let approved = verified && migrate::legacy_approved(&self.config.data_dir, &catalog, name);
+        let approved = if verified {
+            migrate::legacy_approval(&self.config.data_dir, &catalog, name, &manifest)
+        } else {
+            migrate::LegacyApproval::NotApproved
+        };
         let outcome = {
             let mut book = self.book.lock();
             migrate::carry_over(&mut book, &manifest, verified, approved)?

@@ -89,7 +89,12 @@ fn migration_writes_one_grant_with_every_opt_in_off() {
     let manifest = parse(text).unwrap();
     let mut book = GrantBook::in_memory();
     assert_eq!(
-        migrate::carry_over(&mut book, &manifest, true, true),
+        migrate::carry_over(
+            &mut book,
+            &manifest,
+            true,
+            migrate::LegacyApproval::Approved
+        ),
         Ok(Migration::Migrated)
     );
     let grants = book.get("cli").unwrap().clone();
@@ -101,7 +106,15 @@ fn migration_writes_one_grant_with_every_opt_in_off() {
     let mut failing = GrantBook::load(data.path());
     let folder = data.path().join(super::grants::GRANTS_FOLDER);
     std::fs::create_dir_all(folder.join("grants.json.tmp")).unwrap();
-    assert!(migrate::carry_over(&mut failing, &manifest, true, true).is_err());
+    assert!(
+        migrate::carry_over(
+            &mut failing,
+            &manifest,
+            true,
+            migrate::LegacyApproval::Approved,
+        )
+        .is_err()
+    );
     assert!(failing.get("cli").is_none(), "nothing half-written stays");
 }
 
