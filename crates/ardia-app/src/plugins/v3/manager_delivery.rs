@@ -28,9 +28,13 @@ impl Manager {
 
     fn begin_official_install(&self, name: &str) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.official_installs
+        let earlier = self
+            .official_installs
             .lock()
             .insert(name.to_owned(), Arc::clone(&cancel));
+        if let Some(earlier) = earlier {
+            earlier.store(true, Ordering::Release);
+        }
         cancel
     }
 
@@ -171,15 +175,13 @@ impl Manager {
                     &dir,
                 )
             })
-            .filter(|(_, verified)| verified.capability_hash() == discovered.capability_hash());
-        let manifest = snapshot
-            .as_ref()
-            .map_or(discovered, |(_, verified)| verified.clone());
-        let approved =
-            snapshot.is_some() && migrate::legacy_approved(&self.config.data_dir, &catalog, name);
+            .filter(|verified| verified.capability_hash() == discovered.capability_hash());
+        let verified = snapshot.is_some();
+        let manifest = snapshot.unwrap_or(discovered);
+        let approved = verified && migrate::legacy_approved(&self.config.data_dir, &catalog, name);
         let outcome = {
             let mut book = self.book.lock();
-            migrate::carry_over(&mut book, &manifest, snapshot.is_some(), approved)?
+            migrate::carry_over(&mut book, &manifest, verified, approved)?
         };
         if outcome == Migration::Migrated {
             self.enable_locked(name)?;
@@ -216,58 +218,11 @@ impl Manager {
         if !official::read_receipts(&self.config.data_dir).contains_key(name) {
             return Err(format!("{name} {NOT_OURS}"));
         }
-        let wanted = self
-            .effective(name)
-            .is_some_and(|effective| effective.enabled);
         self.disable_locked(name);
-        let folder = self.official_root().join(name);
-        let put_back = |parked: Option<&Path>| {
-            if let Some(parked) = parked {
-                let _ = std::fs::rename(parked, &folder);
-            }
-            self.discover_locked();
-            if wanted && let Err(problem) = self.start_or_retire(name) {
-                log::warn!(target: "ardia_app::plugins::v3", "{name} didn't start again after its removal failed: {problem}");
-            }
-            self.env.changed();
-        };
-        let parked = match std::fs::symlink_metadata(&folder) {
-            Ok(_) => {
-                let trash = folder.with_file_name(format!(
-                    ".{name}.removing-{}",
-                    uuid::Uuid::new_v4().simple()
-                ));
-                if let Err(error) = std::fs::rename(&folder, &trash) {
-                    put_back(None);
-                    return Err(format!(
-                        "{name}'s folder couldn't be removed ({error}), so it's still installed; try again"
-                    ));
-                }
-                Some(trash)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                put_back(None);
-                return Err(format!(
-                    "{name}'s folder couldn't be checked ({error}), so it's still installed; try again"
-                ));
-            }
-        };
-        let kept_grant = self.book.lock().get(name).cloned();
-        let forgot = self.book.lock().forget(name);
-        if let Err(problem) = forgot {
-            put_back(parked.as_deref());
-            return Err(problem);
-        }
-        if let Err(problem) = official::forget_receipt(&self.config.data_dir, name) {
-            if let Some(grants) = kept_grant {
-                self.book.lock().put_back(name, grants);
-            }
-            put_back(parked.as_deref());
-            return Err(problem);
-        }
-        if let Some(parked) = parked {
-            crate::plugins::official::discard(&parked);
+        official::forget_receipt(&self.config.data_dir, name)?;
+        crate::plugins::official::discard(&self.official_root().join(name));
+        if let Err(problem) = self.book.lock().forget(name) {
+            log::warn!(target: "ardia_app::plugins::v3", "{name}'s access couldn't be forgotten: {problem}");
         }
         self.unlink_programs(name, true);
         self.plugins.lock().remove(name);

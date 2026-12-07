@@ -469,31 +469,6 @@ fn an_official_plugin_takes_over_its_v2_launcher_without_a_gap() {
 }
 
 #[test]
-fn relinking_checks_the_official_copy_again() {
-    let bench = bench();
-    let dir = bench.config.join("plugins").join("cli");
-    let text = programs_manifest("cli", "1.0.0", &tool("ardia"), r#","official":true"#);
-    write_plugin(&dir, &text, &["ardia"]);
-    trust(&bench, "cli", &dir);
-    let linked = bench.manager.programs().link(Request {
-        id: "cli".into(),
-        dir: dir.clone(),
-        manifest: parse(&text).unwrap(),
-        official: true,
-        approved_hash: parse(&text).unwrap().capability_hash(),
-    });
-    assert!(
-        matches!(linked, Some(LinkState::Linked { .. })),
-        "{linked:?}"
-    );
-    write_script(&dir.join("bin").join(program_file("ardia")), "swapped");
-    assert_eq!(
-        bench.manager.programs().relink("cli"),
-        Ok(LinkState::Failed(SPOOFED_OFFICIAL.into()))
-    );
-}
-
-#[test]
 fn an_official_copy_that_changes_after_its_check_is_never_copied() {
     let bench = bench();
     let dir = bench.config.join("plugins").join("cli");

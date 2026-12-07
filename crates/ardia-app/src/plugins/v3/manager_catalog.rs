@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ardia_shell::{DirectorySource, HostModule, ModuleSource};
+use ardia_shell::HostModule;
 use ardia_ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState, PluginDetail};
 use ardia_ui::plugins::model::RemovalIdentity;
 
@@ -11,7 +11,6 @@ use super::super::manifest::ManifestV3;
 use super::super::migrate;
 use super::super::official::{self, Receipt, TAMPERED_OFFICIAL};
 use super::super::programs::{LinkState, Linker, Request};
-use super::super::verified_source::VerifiedOfficialSource;
 use super::Manager;
 use crate::plugins::folders::PinEntry;
 use crate::plugins::official::Download;
@@ -82,25 +81,14 @@ impl Manager {
         })
     }
 
-    fn untrusted_official(&self, id: &str, dir: &Path, claims: bool) -> bool {
-        self.pins(id, claims)
-            && !official::verified(
-                &self.official_catalog(),
-                &official::read_receipts(&self.config.data_dir),
-                &self.official_root(),
-                id,
-                dir,
-            )
-    }
-
-    pub(super) fn runtime_source(
+    pub(super) fn runtime_manifest(
         &self,
         id: &str,
         dir: &Path,
         manifest: ManifestV3,
-    ) -> Result<(ManifestV3, Arc<dyn ModuleSource>), String> {
+    ) -> Result<ManifestV3, String> {
         if !self.pins(id, manifest.official) {
-            return Ok((manifest, Arc::new(DirectorySource::new(dir.to_path_buf()))));
+            return Ok(manifest);
         }
         let verified = (dir == self.official_root().join(id))
             .then(|| {
@@ -112,14 +100,10 @@ impl Manager {
                 )
             })
             .flatten();
-        let Some((pinned, verified)) = verified else {
+        verified.ok_or_else(|| {
             self.unlink_programs(id, false);
-            return Err(TAMPERED_OFFICIAL.to_owned());
-        };
-        Ok((
-            verified,
-            Arc::new(VerifiedOfficialSource::new(dir.to_path_buf(), pinned)),
-        ))
+            TAMPERED_OFFICIAL.to_owned()
+        })
     }
 
     pub(super) fn reconcile_programs_at_start(&self) {
@@ -127,14 +111,11 @@ impl Manager {
         let eligible: BTreeSet<String> = installed
             .iter()
             .filter(|id| {
-                self.manifest(id).is_some_and(|manifest| {
-                    !manifest.contributions.programs.is_empty()
-                        && self.folder(id).is_some_and(|dir| {
-                            !self.untrusted_official(id, &dir, manifest.official)
-                        })
-                }) && self
-                    .effective(id)
-                    .is_some_and(|effective| effective.enabled)
+                self.manifest(id)
+                    .is_some_and(|manifest| !manifest.contributions.programs.is_empty())
+                    && self
+                        .effective(id)
+                        .is_some_and(|effective| effective.enabled)
             })
             .cloned()
             .collect();

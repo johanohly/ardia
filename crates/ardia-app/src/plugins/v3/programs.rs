@@ -47,7 +47,7 @@ pub struct Request {
 #[derive(Default)]
 struct Book {
     states: BTreeMap<String, (u64, LinkState)>,
-    requests: BTreeMap<String, Request>,
+    requests: BTreeMap<String, (Request, Option<Arc<Pinned>>)>,
     generation: u64,
 }
 
@@ -193,17 +193,25 @@ impl Linker {
             self.forget(&request.id);
             return None;
         }
+        let pinned = self.verify(&request);
         let _serial = self.serial.lock();
         self.book
             .lock()
             .requests
-            .insert(request.id.clone(), request.clone());
-        Some(self.link_locked(&request))
+            .insert(request.id.clone(), (request.clone(), pinned.clone()));
+        Some(self.link_locked(&request, pinned))
     }
 
-    fn link_locked(&self, request: &Request) -> LinkState {
+    fn verify(&self, request: &Request) -> Option<Arc<Pinned>> {
+        let receipts = read_receipts(&self.data_dir);
+        (request.official || request.manifest.official || receipts.contains_key(&request.id))
+            .then(|| trusted_copy(&self.catalog(), &receipts, &request.id, &request.dir))
+            .flatten()
+    }
+
+    fn link_locked(&self, request: &Request, pinned: Option<Arc<Pinned>>) -> LinkState {
         let generation = self.begin(&request.id);
-        let state = match self.link_now(request, generation) {
+        let state = match self.link_now(request, pinned, generation) {
             Ok(state) => state,
             Err(reason) => {
                 ardia_telemetry::counts::count("plugin_v3_programs_refused");
@@ -222,13 +230,14 @@ impl Linker {
         }
     }
 
-    fn link_now(&self, request: &Request, generation: u64) -> Result<LinkState, String> {
+    fn link_now(
+        &self,
+        request: &Request,
+        pinned: Option<Arc<Pinned>>,
+        generation: u64,
+    ) -> Result<LinkState, String> {
         let catalog = self.catalog();
-        let receipts = read_receipts(&self.data_dir);
-        let receipted = receipts.contains_key(&request.id);
-        let pinned = (request.official || request.manifest.official || receipted)
-            .then(|| trusted_copy(&catalog, &receipts, &request.id, &request.dir))
-            .flatten();
+        let receipted = read_receipts(&self.data_dir).contains_key(&request.id);
         let official = pinned.is_some();
         if let Some(reason) = refusal(request, official, &catalog) {
             return Err(reason);
@@ -306,7 +315,7 @@ impl Linker {
         }
     }
 
-    pub(super) fn after_update_run(
+    fn after_update_run(
         &self,
         request: &Request,
         places: &Places,
@@ -337,11 +346,7 @@ impl Linker {
             steps,
             environment: after_update::child_environment(places, &self.data_dir, None),
             places: places.clone(),
-            trusted: Box::new({
-                let pinned = Arc::clone(&pinned);
-                move |folder| programs::still_pinned(folder, &pinned)
-            }),
-            pinned: Some(pinned),
+            trusted: Box::new(move |folder| programs::still_pinned(folder, &pinned)),
             still_asked: Box::new(move || {
                 book.lock()
                     .states
@@ -349,10 +354,6 @@ impl Linker {
                     .is_some_and(|(at, _)| *at == generation)
             }),
         })
-    }
-
-    pub fn current_generation(&self, id: &str) -> Option<u64> {
-        self.book.lock().states.get(id).map(|(at, _)| *at)
     }
 
     fn legacy_install(&self, id: &str, catalog: &[PinEntry]) -> Option<LegacyInstall> {
@@ -385,14 +386,14 @@ impl Linker {
 
     pub fn relink(&self, id: &str) -> Result<LinkState, String> {
         let _serial = self.serial.lock();
-        let request = self
+        let (request, pinned) = self
             .book
             .lock()
             .requests
             .get(id)
             .cloned()
             .ok_or("its programs aren't linked while it's off")?;
-        Ok(self.link_locked(&request))
+        Ok(self.link_locked(&request, pinned))
     }
 
     fn forget(&self, id: &str) {

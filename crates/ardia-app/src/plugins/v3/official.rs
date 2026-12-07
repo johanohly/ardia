@@ -21,9 +21,6 @@ pub const NOT_FOR_PLATFORM: &str = "Ardia's catalog has no download of it for th
 pub const FOLDER_TAKEN: &str = "a plugin folder by that name is already there and isn't Ardia's official copy, so it was left alone";
 pub const TAMPERED_OFFICIAL: &str = "its official copy changed after Ardia installed it, so it won't run; reinstall it from Settings › Plugins";
 pub const NOT_OURS: &str = "isn't an official plugin Ardia installed";
-pub const CHANGED_WHILE_UNPACKED: &str =
-    "its files changed while Ardia unpacked them, so the copy was thrown away";
-pub const OWNER_CHANGED: &str = "its official copy changed hands while Ardia unpacked the new one, so nothing was replaced; try again";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -124,14 +121,14 @@ pub fn verified_manifest(
     receipts: &BTreeMap<String, Receipt>,
     id: &str,
     dir: &Path,
-) -> Option<(Arc<Pinned>, ManifestV3)> {
+) -> Option<ManifestV3> {
     let pinned = trusted_copy(catalog, receipts, id, dir)?;
     let text = read_manifest_text(dir)?;
     if !pinned.matches(manifest::MANIFEST_FILE, text.as_bytes()) {
         return None;
     }
     let parsed = manifest::parse(&text).ok()?;
-    (parsed.id == id).then_some((pinned, parsed))
+    (parsed.id == id).then_some(parsed)
 }
 
 pub fn verified(
@@ -234,32 +231,16 @@ impl Package<'_> {
 }
 
 pub fn install_archive(package: &Package<'_>, archive: &Path) -> Result<Installed, String> {
-    install_archive_checked(package, archive, &|_| {})
-}
-
-pub fn install_archive_checked(
-    package: &Package<'_>,
-    archive: &Path,
-    unpacked: &dyn Fn(&Path),
-) -> Result<Installed, String> {
     let scratch = scratch_in(package.data_dir)?;
-    let outcome = install_with_scratch(package, archive, &scratch, unpacked);
+    let outcome = install_with_scratch(package, archive, &scratch);
     discard(&scratch);
     outcome
-}
-
-fn matches_archive(dir: &Path, pinned: &Pinned) -> Result<(), String> {
-    tree_pinned(dir)
-        .filter(|tree| tree.payload() == pinned.payload())
-        .map(|_| ())
-        .ok_or_else(|| CHANGED_WHILE_UNPACKED.to_owned())
 }
 
 fn install_with_scratch(
     package: &Package<'_>,
     archive: &Path,
     scratch: &Path,
-    unpacked: &dyn Fn(&Path),
 ) -> Result<Installed, String> {
     let entry = package.entry;
     let held =
@@ -273,10 +254,13 @@ fn install_with_scratch(
         ));
     }
     package.go_on()?;
-    let receipts = read_receipts(package.data_dir);
-    let owned = receipts.get(&entry.name).cloned();
+    let mut receipts = read_receipts(package.data_dir);
+    let previous = receipts
+        .get(&entry.name)
+        .map(|receipt| receipt.version.clone());
     let target = package.root.join(&entry.name);
-    if std::fs::symlink_metadata(&target).is_ok() && owned.is_none() {
+    let present = std::fs::symlink_metadata(&target).is_ok();
+    if present && previous.is_none() {
         return Err(FOLDER_TAKEN.into());
     }
     std::fs::create_dir_all(package.root)
@@ -299,41 +283,19 @@ fn install_with_scratch(
         })
         .and_then(|found| {
             let parsed = checked_manifest(&found.manifest, &entry.name)?;
-            unpacked(&stage);
-            matches_archive(&stage, &found.pinned)?;
             package.go_on()?;
-            if read_receipts(package.data_dir).get(&entry.name) != owned.as_ref() {
-                return Err(OWNER_CHANGED.to_owned());
-            }
             Ok((parsed, found.pinned))
         });
-    let (parsed, pinned) = match staged {
-        Ok(found) => found,
-        Err(problem) => {
-            discard(&stage);
-            return Err(problem);
-        }
-    };
-    let placed = if owned.is_some() && std::fs::symlink_metadata(&target).is_ok() {
-        swap_in(&stage, &target)
-    } else {
-        place_first(&stage, &target).map(|()| None)
-    };
-    let parked = match placed {
-        Ok(parked) => parked,
-        Err(problem) => {
-            discard(&stage);
-            return Err(problem);
-        }
-    };
-    if let Err(problem) = matches_archive(&target, &pinned) {
-        swap_back(&target, parked);
-        return Err(problem);
-    }
-    let previous = receipts
-        .get(&entry.name)
-        .map(|receipt| receipt.version.clone());
-    let mut receipts = receipts;
+    let placed = staged.and_then(|(parsed, pinned)| {
+        let parked = if present {
+            swap_in(&stage, &target)?
+        } else {
+            place_first(&stage, &target)?;
+            None
+        };
+        Ok((parsed, pinned, parked))
+    });
+    let (parsed, pinned, parked) = placed.inspect_err(|_| discard(&stage))?;
     receipts.insert(
         entry.name.clone(),
         Receipt {

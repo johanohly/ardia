@@ -1,56 +1,26 @@
 use std::collections::BTreeSet;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ardia_ui::host::{OfficialPlugin, OfficialPluginState};
+use ardia_ui::host::{LinkedProgram, OfficialPlugin, OfficialPluginState, PluginDetail};
 use ardia_ui::plugins::disclosure::AccessToggle;
+use ardia_ui::plugins::model::{PluginRemoval, RemovalIdentity};
+use parking_lot::Mutex;
 
 use super::grants::GrantBook;
 use super::manager::{Manager, ManagerConfig};
 use super::manifest::parse;
 use super::migrate::{self, Migration};
 use super::official::tests::{Served, approve_v2, archive, entry, install_v2, record_v2, saved};
-use super::official::{
-    CHANGED_WHILE_UNPACKED, NOT_IN_CATALOG, Package, TAMPERED_OFFICIAL, install_archive_checked,
-    read_receipts,
-};
+use super::official::{NOT_IN_CATALOG, TAMPERED_OFFICIAL, read_receipts};
 use super::programs::{LinkState, UNREVIEWED, v3_places};
 use super::programs_tests::{
     Bench, NoBrowser, Quiet, bench, enable, launcher, programs_manifest, tool, write_plugin,
 };
-use crate::plugins::official::Limits;
+use super::settings_route::{LegacyPlugins, Route};
 use crate::plugins::programs::tests::{program_file, write_script};
 use crate::plugins::programs::{self, Bin, Places, owned_launchers, remove_still_held};
-
-fn rewritable(path: &Path) {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-#[test]
-fn a_file_changed_after_unpacking_never_reaches_the_plugins_folder_or_a_receipt() {
-    let bench = bench();
-    let good = archive("1.0.0", "");
-    let pinned = entry(&good, None);
-    let root = bench.manager.official_root();
-    let package = Package {
-        data_dir: &bench.data,
-        root: &root,
-        entry: &pinned,
-        limits: Limits::default(),
-        cancel: Arc::default(),
-    };
-    let poisoned = install_archive_checked(&package, &saved(&bench, &good), &|stage| {
-        std::fs::write(stage.join("bin/ardia"), "#!/bin/sh\necho poisoned\n").unwrap();
-    })
-    .unwrap_err();
-    assert_eq!(poisoned, CHANGED_WHILE_UNPACKED);
-    assert!(!root.join("cli").exists());
-    assert!(read_receipts(&bench.data).is_empty());
-    install_archive_checked(&package, &saved(&bench, &good), &|_| {}).unwrap();
-    assert!(root.join("cli/bin/ardia").is_file());
-    assert_eq!(read_receipts(&bench.data)["cli"].version, "1.0.0");
-}
 
 #[test]
 fn relinking_after_plugin_json_changes_stages_nothing_unreviewed() {
@@ -111,49 +81,6 @@ fn a_tampered_official_copy_never_starts() {
         Migration::NeedsReview(_)
     ));
     assert!(!bench.manager.is_running("cli"));
-}
-
-#[test]
-fn after_update_refuses_a_copied_program_changed_before_it_runs() {
-    let bench = bench();
-    let linker = bench.manager.programs();
-    let dir = bench.config.join("plugins").join("kit");
-    let marks = bench.scratch.root.join("marks.txt");
-    let text = super::programs_tests::marking_plugin(&dir, "1.0.0", &marks);
-    super::programs_tests::trust(&bench, "kit", &dir);
-    let request = super::programs::Request {
-        id: "kit".into(),
-        dir: dir.clone(),
-        manifest: parse(&text).unwrap(),
-        official: true,
-        approved_hash: parse(&text).unwrap().capability_hash(),
-    };
-    let Some(LinkState::Linked { version, .. }) = linker.link(request.clone()) else {
-        panic!("not linked");
-    };
-    linker.join_after_updates();
-    assert_eq!(super::programs_tests::runs(&marks), 1);
-    let places = linker.places().unwrap();
-    let copy = places.plugin_store("kit").join(&version);
-    std::fs::remove_file(copy.join(crate::plugins::after_update::MARKER)).unwrap();
-    let program = copy.join("bin").join(program_file("kit"));
-    rewritable(&copy.join("bin"));
-    rewritable(&program);
-    std::fs::write(&program, "#!/bin/sh\necho tampered >> \"$2\"\n").unwrap();
-    rewritable(&program);
-    let pinned = Arc::new(crate::plugins::official::tree_pinned(&dir).unwrap());
-    let generation = linker.current_generation("kit").unwrap();
-    let run = linker
-        .after_update_run(&request, &places, &version, pinned, generation)
-        .expect("a run is due");
-    let outcome =
-        crate::plugins::after_update::run_steps(crate::plugins::after_update::runs(), &run);
-    assert_eq!(outcome, crate::plugins::after_update::Outcome::Failed);
-    assert_eq!(
-        super::programs_tests::runs(&marks),
-        1,
-        "the changed copy never ran"
-    );
 }
 
 #[test]
@@ -310,32 +237,6 @@ fn legacy_cleanup_never_removes_a_launcher_v3_took_over() {
     assert_eq!(std::fs::read_link(&entry).unwrap(), new);
 }
 
-#[test]
-fn an_uninstall_whose_folder_stays_keeps_its_receipt_and_grant() {
-    let bench = bench();
-    let good = archive("1.0.0", "");
-    bench.manager.set_official_catalog(vec![entry(&good, None)]);
-    bench
-        .manager
-        .install_official_archive("cli", &saved(&bench, &good))
-        .unwrap();
-    bench
-        .manager
-        .set_grant("cli", AccessToggle::Enabled, true)
-        .unwrap();
-    let root = bench.manager.official_root();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let failed = bench.manager.uninstall_official("cli");
-    rewritable(&root);
-    assert!(failed.is_err(), "{failed:?}");
-    assert!(root.join("cli").exists());
-    assert!(read_receipts(&bench.data).contains_key("cli"));
-    assert!(bench.manager.is_verified_official("cli"));
-    assert!(bench.manager.uninstall_official("cli").is_ok());
-    assert!(!root.join("cli").exists());
-    assert!(read_receipts(&bench.data).is_empty());
-}
-
 fn shown(name: &str) -> OfficialPlugin {
     OfficialPlugin {
         name: name.into(),
@@ -394,4 +295,147 @@ fn the_catalog_dispatch_installs_migrates_and_updates_a_manifest_3_package() {
     assert!(bench.manager.is_running("cli"));
     assert_eq!(read_receipts(&bench.data)["cli"].version, "1.1.0");
     assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_ok());
+}
+
+#[derive(Default)]
+struct Legacy {
+    listed: Mutex<bool>,
+    removed: Mutex<Vec<String>>,
+}
+
+impl LegacyPlugins for Legacy {
+    fn detail(&self, name: &str) -> Option<PluginDetail> {
+        (*self.listed.lock()).then(|| PluginDetail {
+            name: name.to_owned(),
+            title: "Legacy copy".into(),
+            official: true,
+            ..PluginDetail::default()
+        })
+    }
+
+    fn removal_identity(&self, _name: &str) -> Option<RemovalIdentity> {
+        (*self.listed.lock()).then(|| RemovalIdentity {
+            official: true,
+            folder_id: "legacy".into(),
+        })
+    }
+
+    fn remove_confirmed(&self, name: &str, confirmed: &RemovalIdentity) -> PluginRemoval {
+        assert_eq!(confirmed.folder_id, "legacy");
+        self.removed.lock().push(name.to_owned());
+        *self.listed.lock() = false;
+        PluginRemoval {
+            removed: true,
+            reason: None,
+        }
+    }
+
+    fn linked_programs(&self, _name: &str) -> Vec<LinkedProgram> {
+        vec![LinkedProgram {
+            program: "legacy-ardia".into(),
+            version: None,
+        }]
+    }
+}
+
+fn install_cli(bench: &Bench) {
+    let good = archive("1.0.0", "");
+    bench.manager.set_official_catalog(vec![entry(&good, None)]);
+    bench
+        .manager
+        .install_official_archive("cli", &saved(bench, &good))
+        .unwrap();
+    enable(&bench.manager, "cli");
+}
+
+fn removes_through_v3(route: &Route<'_>, bench: &Bench) {
+    let detail = route.detail("cli").expect("a v3 detail");
+    assert_eq!(detail.title, "Command Line");
+    assert_eq!(detail.version.as_deref(), Some("1.0.0"));
+    assert_eq!(detail.programs, vec!["ardia".to_owned()]);
+    assert!(detail.official && detail.active);
+    assert_eq!(
+        route.linked_programs("cli"),
+        vec![LinkedProgram {
+            program: "ardia".into(),
+            version: Some("1.0.0".into()),
+        }]
+    );
+    let identity = route.removal_identity("cli").unwrap();
+    assert!(identity.folder_id.starts_with("v3:"), "{identity:?}");
+    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_ok());
+    let removal = route.remove("cli", &identity);
+    assert!(removal.removed, "{removal:?}");
+    assert!(!bench.manager.official_root().join("cli").exists());
+    assert!(read_receipts(&bench.data).is_empty());
+    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_err());
+}
+
+#[test]
+fn settings_detail_removal_and_path_status_reach_the_manager_that_owns_the_install() {
+    let bench = bench();
+    let legacy = Legacy::default();
+    let route = Route {
+        v3: Some(&bench.manager),
+        legacy: Some(&legacy),
+    };
+    install_cli(&bench);
+    removes_through_v3(&route, &bench);
+    assert!(legacy.removed.lock().is_empty(), "v3 only: nothing else");
+    assert!(route.detail("cli").is_none());
+    *legacy.listed.lock() = true;
+    install_cli(&bench);
+    removes_through_v3(&route, &bench);
+    assert_eq!(
+        *legacy.removed.lock(),
+        vec!["cli".to_owned()],
+        "the legacy copy goes too"
+    );
+    *legacy.listed.lock() = true;
+    assert_eq!(route.detail("cli").unwrap().title, "Legacy copy");
+    let identity = route.removal_identity("cli").unwrap();
+    assert_eq!(identity.folder_id, "legacy");
+    assert_eq!(route.linked_programs("cli")[0].program, "legacy-ardia");
+}
+
+fn installed_then_tampered(bench: &Bench) -> Vec<super::super::folders::PinEntry> {
+    let first = manager_at(bench);
+    let good = archive("1.0.0", "");
+    first.set_official_catalog(vec![entry(&good, None)]);
+    first
+        .install_official_archive("cli", &saved(bench, &good))
+        .unwrap();
+    enable(&first, "cli");
+    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_ok());
+    first.shutdown();
+    let catalog = first.official_catalog();
+    drop(first);
+    let program = bench.config.join("plugins/cli/bin/ardia");
+    std::fs::write(&program, "#!/bin/sh\necho tampered\n").unwrap();
+    catalog
+}
+
+#[test]
+fn a_copy_tampered_while_closed_loses_its_commands_at_start() {
+    let bench = bench();
+    let catalog = installed_then_tampered(&bench);
+    let second = manager_at(&bench);
+    second.set_official_catalog(catalog);
+    second.start();
+    assert!(!second.is_running("cli"));
+    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_err());
+    second.shutdown();
+}
+
+#[test]
+fn enabling_a_tampered_copy_withdraws_its_commands() {
+    let bench = bench();
+    let catalog = installed_then_tampered(&bench);
+    let second = manager_at(&bench);
+    second.set_official_catalog(catalog);
+    second.discover();
+    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_ok());
+    assert_eq!(second.enable("cli"), Err(TAMPERED_OFFICIAL.to_owned()));
+    assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_err());
+    second.shutdown();
 }

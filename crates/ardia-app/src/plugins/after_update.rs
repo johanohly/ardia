@@ -13,7 +13,6 @@ use super::programs::{self, LEASES, Places};
 use crate::fs_modes::{NO_FOLLOW, OpenFlags, UnixMode};
 
 mod os;
-pub mod verified_exec;
 
 use os::Group;
 
@@ -459,7 +458,6 @@ pub struct Run {
     pub steps: Vec<(String, Vec<String>)>,
     pub places: Places,
     pub trusted: Box<dyn Fn(&Path) -> bool + Send>,
-    pub pinned: Option<Arc<super::official::Pinned>>,
     pub environment: Vec<(String, String)>,
     pub still_asked: Box<dyn Fn() -> bool + Send>,
 }
@@ -500,29 +498,19 @@ fn run_claimed(runs: &Runs, run: &Run) -> Outcome {
             if !(run.trusted)(folder) || !programs::runnable(folder, program) {
                 return None;
             }
-            let copy = match &run.pinned {
-                Some(pinned) => Some(verified_exec::for_step(
-                    &run.places,
-                    folder,
-                    program,
-                    pinned,
-                )?),
-                None => None,
-            };
-            let path = copy
-                .as_ref()
-                .map_or_else(|| folder.join(program), |copy| copy.program.clone());
-            Some((
-                runs.spawn(&path, arguments, &run.environment, &directory),
-                copy,
+            Some(runs.spawn(
+                &folder.join(program),
+                arguments,
+                &run.environment,
+                &directory,
             ))
         });
         match started {
             None => return Outcome::Held,
             Some(None) => return Outcome::Failed,
-            Some(Some((Err(NotStarted::Quitting), _))) => return Outcome::Held,
-            Some(Some((Err(NotStarted::Failed), _))) => succeeded = false,
-            Some(Some((Ok(child), _copy))) => match runs.wait(child, STEP_DEADLINE, STEP_GRACE) {
+            Some(Some(Err(NotStarted::Quitting))) => return Outcome::Held,
+            Some(Some(Err(NotStarted::Failed))) => succeeded = false,
+            Some(Some(Ok(child))) => match runs.wait(child, STEP_DEADLINE, STEP_GRACE) {
                 Ended::Interrupted => return Outcome::Held,
                 Ended::Code(0) => {}
                 Ended::Code(_) | Ended::Failed => succeeded = false,

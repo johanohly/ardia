@@ -163,7 +163,6 @@ fn run_of(places: &Places, steps: &[(&str, &[&str])], asked: bool) -> Run {
             .collect(),
         places: places.clone(),
         trusted: Box::new(|_| true),
-        pinned: None,
         environment: if cfg!(windows) {
             std::env::vars().collect()
         } else {

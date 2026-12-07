@@ -198,6 +198,26 @@ fn a_users_own_folder_by_that_name_is_left_alone() {
 }
 
 #[test]
+fn a_first_install_never_replaces_a_folder_that_appeared_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join(".cli.staging");
+    let target = dir.path().join("cli");
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join("plugin.json"), "{}").unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("notes.txt"), "mine").unwrap();
+    assert_eq!(place_first(&stage, &target), Err(FOLDER_TAKEN.to_owned()));
+    assert_eq!(
+        std::fs::read_to_string(target.join("notes.txt")).unwrap(),
+        "mine"
+    );
+    assert!(stage.join("plugin.json").is_file());
+    std::fs::remove_dir_all(&target).unwrap();
+    assert_eq!(place_first(&stage, &target), Ok(()));
+    assert!(target.join("plugin.json").is_file());
+}
+
+#[test]
 fn updates_download_only_when_the_catalog_moves_and_verify_every_time() {
     let bench = bench();
     let first = archive("1.0.0", "");

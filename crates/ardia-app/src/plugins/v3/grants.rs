@@ -204,19 +204,10 @@ impl GrantBook {
     }
 
     pub fn forget(&mut self, id: &str) -> Result<(), String> {
-        let Some(previous) = self.plugins.remove(id) else {
-            return Ok(());
-        };
-        self.save().inspect_err(|_| {
-            self.plugins.insert(id.to_owned(), previous);
-        })
-    }
-
-    pub fn put_back(&mut self, id: &str, grants: Grants) {
-        self.plugins.insert(id.to_owned(), grants);
-        if let Err(problem) = self.save() {
-            log::warn!(target: "ardia_app::plugins::v3", "{id}'s access couldn't be written back: {problem}");
+        if self.plugins.remove(id).is_some() {
+            self.save()?;
         }
+        Ok(())
     }
 
     fn save(&self) -> Result<(), String> {

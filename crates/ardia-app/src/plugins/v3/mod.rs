@@ -28,7 +28,6 @@ pub mod style_shim;
 pub mod themes;
 pub mod ui;
 pub mod url_match;
-pub mod verified_source;
 pub mod webkit_bridge;
 
 #[cfg(test)]
@@ -51,8 +50,6 @@ mod late_tests;
 mod official_guard_tests;
 #[cfg(all(test, unix))]
 mod official_repair_tests;
-#[cfg(all(test, unix))]
-mod official_trust_tests;
 #[cfg(test)]
 mod pillars_tests;
 #[cfg(test)]

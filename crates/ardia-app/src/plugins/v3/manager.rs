@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ardia_shell::{RuntimeConfig, ShellRuntime, ThemePalette};
+use ardia_shell::{DirectorySource, RuntimeConfig, ShellRuntime, ThemePalette};
 use ardia_telemetry::plugins_v3::{self as telemetry, Event, Failure, Timing};
 use ardia_ui::plugins::disclosure::AccessToggle;
 use ardia_ui::shell_widgets::{WidgetPolicy, plugin_widgets};
@@ -339,7 +339,7 @@ impl Manager {
                 .map_err(|problems| problems.join("; "))?;
             (entry.found.dir.clone(), entry.found.source, manifest)
         };
-        let (manifest, modules_source) = self.runtime_source(id, &dir, manifest)?;
+        let manifest = self.runtime_manifest(id, &dir, manifest)?;
         let effective = {
             let book = self.book.lock();
             let grants = book
@@ -394,7 +394,7 @@ impl Manager {
                 Vec::new()
             },
         });
-        let mut config = RuntimeConfig::new(modules_source)
+        let mut config = RuntimeConfig::new(Arc::new(DirectorySource::new(dir.clone())))
             .widgets(Arc::new(widgets))
             .carry(crate::counted::stamp, crate::counted::deliver_stamped);
         config.thread_name = format!("ardia-plugin-{id}");

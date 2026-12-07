@@ -932,10 +932,6 @@ impl<'a, W: Write> PinnedHasher<'a, W> {
     pub fn matched(self) -> bool {
         hex(&self.hasher.finalize()) == self.expected.digest
     }
-
-    pub fn matched_into(self) -> Option<W> {
-        (hex(&self.hasher.finalize()) == self.expected.digest).then_some(self.inner)
-    }
 }
 
 impl<W: Write> Write for PinnedHasher<'_, W> {
