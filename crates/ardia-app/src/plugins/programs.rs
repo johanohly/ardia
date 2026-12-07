@@ -262,8 +262,25 @@ pub(crate) fn still_pinned(version_folder: &Path, pinned: &Pinned) -> bool {
     is_real_folder(version_folder) && matches_pinned(version_folder, pinned)
 }
 
-fn bin_lock(places: &Places) -> Option<FileLock> {
-    lock_file(places, ".bin.lock")
+pub(crate) fn bin_lock_path(places: &Places) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(os::path_bytes(&places.bin_dir));
+    let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    Some(places.store.parent()?.join(format!(".bin-{short}.lock")))
+}
+
+pub(crate) fn bin_lock(places: &Places) -> Option<FileLock> {
+    real_folder(&places.store)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .unix_mode(0o600)
+        .open_flags(NO_FOLLOW)
+        .open(bin_lock_path(places)?)
+        .ok()?;
+    FileLock::acquire(file)
 }
 
 pub fn link_target(path: &Path) -> Option<String> {
@@ -494,10 +511,6 @@ impl Bin {
         false
     }
 
-    fn remove(&self, name: &str) -> bool {
-        std::fs::remove_file(self.entry(name)).is_ok()
-    }
-
     fn links_into_store(&self, places: &Places) -> Vec<(String, Vec<u8>)> {
         self.names()
             .into_iter()
@@ -715,10 +728,26 @@ fn moved_without_replacing(from: &Path, to: &Path) -> bool {
 }
 
 fn unlink_others(plugin: &str, keeping: &BTreeSet<String>, places: &Places, bin: &Bin) {
-    for (name, target) in bin.links_into_store(places) {
-        if !keeping.contains(&name) && is_launcher_path(&target, &places.store, Some(plugin)) {
-            bin.remove(&name);
-        }
+    remove_still_held(bin, &owned_launchers(plugin, keeping, places, bin));
+}
+
+pub(crate) fn owned_launchers(
+    plugin: &str,
+    keeping: &BTreeSet<String>,
+    places: &Places,
+    bin: &Bin,
+) -> Vec<(String, Vec<u8>)> {
+    bin.links_into_store(places)
+        .into_iter()
+        .filter(|(name, target)| {
+            !keeping.contains(name) && is_launcher_path(target, &places.store, Some(plugin))
+        })
+        .collect()
+}
+
+pub(crate) fn remove_still_held(bin: &Bin, stale: &[(String, Vec<u8>)]) {
+    for (name, target) in stale {
+        bin.remove_holding(name, target);
     }
 }
 
@@ -1462,12 +1491,14 @@ pub fn withdraw_all_but(
     if let Some(_bin_held) = bin_lock(places)
         && let Ok(bin) = Bin::open(places, false)
     {
-        for (name, target) in bin.links_into_store(places) {
-            if launcher_owner(&target, &places.store).is_some_and(|owner| !active.contains(&owner))
-            {
-                bin.remove(&name);
-            }
-        }
+        let stale: Vec<(String, Vec<u8>)> = bin
+            .links_into_store(places)
+            .into_iter()
+            .filter(|(_, target)| {
+                launcher_owner(target, &places.store).is_some_and(|owner| !active.contains(&owner))
+            })
+            .collect();
+        remove_still_held(&bin, &stale);
     }
     let plugins: Vec<String> = std::fs::read_dir(&places.store)
         .map(|dir| {

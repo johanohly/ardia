@@ -10,7 +10,7 @@ use super::grants::GRANTS_FOLDER;
 use super::manifest::{self, ManifestV3};
 use crate::plugins::folders::PinEntry;
 use crate::plugins::official::{
-    self as legacy, Download, Limits, Pinned, discard, snapshot, tree_pinned, unpack,
+    self as legacy, Download, Limits, Pinned, discard, snapshot, tree_pinned, unpack_pinned,
 };
 
 pub const RECEIPTS_FILE: &str = "official.json";
@@ -18,6 +18,10 @@ pub const MAX_RECEIPTS_BYTES: u64 = 64 * 1024;
 pub const NOT_IN_CATALOG: &str = "Ardia's catalog has no official plugin by that name";
 pub const NOT_FOR_PLATFORM: &str = "Ardia's catalog has no download of it for this computer";
 pub const FOLDER_TAKEN: &str = "a plugin folder by that name is already there and isn't Ardia's official copy, so it was left alone";
+pub const TAMPERED_OFFICIAL: &str = "its official copy changed after Ardia installed it, so it won't run; reinstall it from Settings › Plugins";
+pub const NOT_OURS: &str = "isn't an official plugin Ardia installed";
+pub const CHANGED_WHILE_UNPACKED: &str =
+    "its files changed while Ardia unpacked them, so the copy was thrown away";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -106,6 +110,21 @@ pub fn trusted_copy(
     (pinned.payload() == receipt.digest).then(|| Arc::new(pinned))
 }
 
+pub fn verified_manifest(
+    catalog: &[PinEntry],
+    receipts: &BTreeMap<String, Receipt>,
+    id: &str,
+    dir: &Path,
+) -> Option<(Arc<Pinned>, ManifestV3)> {
+    let pinned = trusted_copy(catalog, receipts, id, dir)?;
+    let text = read_manifest_text(dir)?;
+    if !pinned.matches(manifest::MANIFEST_FILE, text.as_bytes()) {
+        return None;
+    }
+    let parsed = manifest::parse(&text).ok()?;
+    (parsed.id == id).then_some((pinned, parsed))
+}
+
 pub fn verified(
     catalog: &[PinEntry],
     receipts: &BTreeMap<String, Receipt>,
@@ -135,12 +154,12 @@ fn scratch_in(data_dir: &Path) -> Result<PathBuf, String> {
     Ok(scratch)
 }
 
-fn checked_manifest(stage: &Path, name: &str) -> Result<ManifestV3, String> {
-    let text = read_manifest_text(stage).ok_or("its plugin.json can't be read")?;
-    if !manifest::declares_v3(&text) {
+fn checked_manifest(bytes: &[u8], name: &str) -> Result<ManifestV3, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "its plugin.json can't be read")?;
+    if !manifest::declares_v3(text) {
         return Err("it isn't a manifest 3 plugin".into());
     }
-    let parsed = manifest::parse(&text).map_err(|problems| problems.join("; "))?;
+    let parsed = manifest::parse(text).map_err(|problems| problems.join("; "))?;
     if parsed.id != name {
         return Err(format!("its plugin.json names {}, not {name}", parsed.id));
     }
@@ -185,16 +204,32 @@ pub struct Package<'a> {
 }
 
 pub fn install_archive(package: &Package<'_>, archive: &Path) -> Result<Installed, String> {
+    install_archive_checked(package, archive, &|_| {})
+}
+
+pub fn install_archive_checked(
+    package: &Package<'_>,
+    archive: &Path,
+    unpacked: &dyn Fn(&Path),
+) -> Result<Installed, String> {
     let scratch = scratch_in(package.data_dir)?;
-    let outcome = install_with_scratch(package, archive, &scratch);
+    let outcome = install_with_scratch(package, archive, &scratch, unpacked);
     discard(&scratch);
     outcome
+}
+
+fn matches_archive(dir: &Path, pinned: &Pinned) -> Result<(), String> {
+    tree_pinned(dir)
+        .filter(|tree| tree.payload() == pinned.payload())
+        .map(|_| ())
+        .ok_or_else(|| CHANGED_WHILE_UNPACKED.to_owned())
 }
 
 fn install_with_scratch(
     package: &Package<'_>,
     archive: &Path,
     scratch: &Path,
+    unpacked: &dyn Fn(&Path),
 ) -> Result<Installed, String> {
     let entry = package.entry;
     let held =
@@ -220,14 +255,14 @@ fn install_with_scratch(
     let mut file = held.file;
     let staged = std::fs::create_dir(&stage)
         .map_err(|error| format!("its folder couldn't be made ({error})"))
-        .and_then(|()| unpack(&mut file, &entry.name, &stage, scratch, &package.limits))
-        .and_then(|()| checked_manifest(&stage, &entry.name))
-        .and_then(|parsed| {
-            tree_pinned(&stage)
-                .map(|pinned| (parsed, pinned.payload().to_owned()))
-                .ok_or_else(|| "its files couldn't be read back".to_owned())
+        .and_then(|()| unpack_pinned(&mut file, &entry.name, &stage, scratch, &package.limits))
+        .and_then(|found| {
+            let parsed = checked_manifest(&found.manifest, &entry.name)?;
+            unpacked(&stage);
+            matches_archive(&stage, &found.pinned)?;
+            Ok((parsed, found.pinned))
         });
-    let (parsed, digest) = match staged {
+    let (parsed, pinned) = match staged {
         Ok(found) => found,
         Err(problem) => {
             discard(&stage);
@@ -241,6 +276,10 @@ fn install_with_scratch(
             return Err(problem);
         }
     };
+    if let Err(problem) = matches_archive(&target, &pinned) {
+        swap_back(&target, parked);
+        return Err(problem);
+    }
     let previous = receipts
         .get(&entry.name)
         .map(|receipt| receipt.version.clone());
@@ -250,7 +289,7 @@ fn install_with_scratch(
         Receipt {
             sha256: held.sha,
             version: parsed.version.clone(),
-            digest,
+            digest: pinned.payload().to_owned(),
         },
     );
     if let Err(problem) = write_receipts(package.data_dir, receipts) {
@@ -305,4 +344,4 @@ pub fn download(package: &Package<'_>, transport: &dyn Download) -> Result<Downl
 
 #[cfg(all(test, unix))]
 #[path = "official_tests.rs"]
-mod tests;
+pub(super) mod tests;

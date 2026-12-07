@@ -6070,6 +6070,20 @@ impl UiHost for AppCoordinator {
         let Some(service) = self.plugins.lock().clone() else {
             return;
         };
+        if command == ardia_ui::host::PluginCommand::Remove
+            && let Some(manager) = self
+                .plugins_v3()
+                .filter(|manager| manager.official_receipt(name).is_some())
+        {
+            match manager.uninstall_official(name) {
+                Ok(()) => ardia_telemetry::counts::count("plugin_removals"),
+                Err(problem) => {
+                    log::warn!(target: "ardia_app::plugins::v3", "{name} wasn't removed: {problem}")
+                }
+            }
+            self.signal.emit(ardia_ui::host_data::HostTopics::PLUGINS);
+            return;
+        }
         match command {
             ardia_ui::host::PluginCommand::Restart => service.restart_plugin(name),
             ardia_ui::host::PluginCommand::Remove => {
@@ -6086,14 +6100,27 @@ impl UiHost for AppCoordinator {
     }
 
     fn official_plugins(&self) -> Option<Vec<ardia_ui::host::OfficialPlugin>> {
-        self.plugin_service()
-            .map(|service| service.official_plugins())
+        let mut shown = self
+            .plugin_service()
+            .map(|service| service.official_plugins())?;
+        if let Some(manager) = self.plugins_v3() {
+            manager.show_officials(&mut shown);
+        }
+        Some(shown)
     }
 
     fn install_official_plugin(
         &self,
         name: String,
     ) -> Option<futures::channel::oneshot::Receiver<Result<(), String>>> {
+        if let Some(manager) = self
+            .plugins_v3()
+            .filter(|manager| manager.serves_official(&name))
+        {
+            return Some(crate::plugins::v3::deliver_official_in_background(
+                &manager, &name,
+            ));
+        }
         self.plugin_service()
             .map(|service| service.install_official(&name))
     }

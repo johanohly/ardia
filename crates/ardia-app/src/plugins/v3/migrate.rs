@@ -1,10 +1,10 @@
 use std::path::Path;
 
-use ardia_ui::plugins::disclosure::AccessToggle;
-
 use super::grants::GrantBook;
 use super::manifest::ManifestV3;
-use crate::plugins::records::read_records;
+use crate::plugins::folders::{BUNDLED_FOLDER_ID, OFFICIAL_FOLDER, PinEntry};
+use crate::plugins::official::{Store, folder_id, read_manifest_text};
+use crate::plugins::records::{approval_hash, read_records};
 
 pub const NOT_OFFICIAL: &str =
     "it isn't the copy Ardia's catalog pins, so it needs your review in Settings › Plugins";
@@ -20,10 +20,28 @@ pub enum Migration {
     NeedsReview(String),
 }
 
-pub fn legacy_approved(data_dir: &Path, name: &str) -> bool {
-    read_records(data_dir)
-        .get(name)
-        .is_some_and(|record| record.enabled && record.approved.is_some())
+pub fn legacy_approved(data_dir: &Path, catalog: &[PinEntry], name: &str) -> bool {
+    let Some(approved) = read_records(data_dir)
+        .remove(name)
+        .filter(|record| record.enabled)
+        .and_then(|record| record.approved)
+    else {
+        return false;
+    };
+    let Some(entry) = catalog.iter().find(|entry| entry.name == name) else {
+        return false;
+    };
+    let store = Store::new(data_dir.join(OFFICIAL_FOLDER));
+    let Some(sha) = store.active_sha(name).filter(|sha| entry.trusts(sha)) else {
+        return false;
+    };
+    let Ok(copy) = store.verified_copy(name, &sha, true) else {
+        return false;
+    };
+    read_manifest_text(&copy.path).is_some_and(|text| {
+        approved == approval_hash(&text, &folder_id(&sha))
+            || approved == approval_hash(&text, BUNDLED_FOLDER_ID)
+    })
 }
 
 pub fn carry_over(
@@ -49,11 +67,7 @@ pub fn carry_over(
     if !legacy_approved {
         return Ok(Migration::NotApproved);
     }
-    book.set(manifest, AccessToggle::Enabled, true)?;
-    if let Err(problem) = book.set(manifest, AccessToggle::UiOverrides, false) {
-        let _ = book.turn_off(&manifest.id);
-        return Err(problem);
-    }
+    book.migrate_official_grant(manifest)?;
     ardia_telemetry::counts::count("plugin_v3_migrated");
     Ok(Migration::Migrated)
 }

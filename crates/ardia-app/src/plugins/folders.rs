@@ -46,6 +46,7 @@ pub struct PinEntry {
     pub reserved_programs: Vec<String>,
     pub example: Option<String>,
     pub legacy_install: Option<super::legacy_install::LegacySpec>,
+    pub v3: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +211,7 @@ pub fn parse_pin(text: &str) -> Vec<PinEntry> {
                 example: short_text(plugin.get("example"), 200),
                 reserved_programs,
                 legacy_install,
+                v3: plugin.get("manifest").and_then(Value::as_i64) == Some(3),
             })
         })
         .collect()

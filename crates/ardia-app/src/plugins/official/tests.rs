@@ -104,6 +104,7 @@ pub fn pin_entry(name: &str, archive: &[u8]) -> PinEntry {
         reserved_programs: vec!["kit".into()],
         example: None,
         legacy_install: None,
+        v3: false,
     }
 }
 

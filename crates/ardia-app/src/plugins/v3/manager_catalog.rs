@@ -1,11 +1,15 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ardia_shell::HostModule;
+use ardia_ui::host::{OfficialPlugin, OfficialPluginState};
 
 use super::super::host::{self, PluginCtx};
 use super::super::migrate::{self, Migration};
-use super::super::official::{self, Installed, NOT_IN_CATALOG, Package};
+use super::super::official::{
+    self, Installed, NOT_IN_CATALOG, NOT_OURS, Package, Receipt, TAMPERED_OFFICIAL,
+};
 use super::super::programs::{LinkState, Linker, Request};
 use super::Manager;
 use crate::plugins::folders::PinEntry;
@@ -59,12 +63,109 @@ impl Manager {
         }
         let dir = self.folder(id)?;
         let official = dir == self.official_root().join(id);
+        let approved_hash = self.book.lock().get(id)?.approved.clone();
         self.programs.link(Request {
             id: id.to_owned(),
             dir,
             manifest,
             official,
+            approved_hash,
         })
+    }
+
+    pub(super) fn official_runtime_problem(
+        &self,
+        id: &str,
+        dir: &Path,
+        claims: bool,
+    ) -> Option<String> {
+        let receipts = official::read_receipts(&self.config.data_dir);
+        let at_official = dir == self.official_root().join(id).as_path();
+        if !(claims || (at_official && receipts.contains_key(id))) {
+            return None;
+        }
+        let trusted = official::verified(
+            &self.official_catalog(),
+            &receipts,
+            &self.official_root(),
+            id,
+            dir,
+        );
+        (!trusted).then(|| TAMPERED_OFFICIAL.to_owned())
+    }
+
+    pub(super) fn reconcile_programs_at_start(&self) {
+        let installed: BTreeSet<String> = self.ids().into_iter().collect();
+        let eligible: BTreeSet<String> = installed
+            .iter()
+            .filter(|id| {
+                self.manifest(id)
+                    .is_some_and(|manifest| !manifest.contributions.programs.is_empty())
+                    && self
+                        .effective(id)
+                        .is_some_and(|effective| effective.enabled)
+            })
+            .cloned()
+            .collect();
+        self.programs.reconcile(&eligible, &installed);
+    }
+
+    pub(super) fn migrate_at_start(self: &Arc<Self>) {
+        let receipts = official::read_receipts(&self.config.data_dir);
+        for id in self.ids() {
+            if !receipts.contains_key(&id) || self.book.lock().get(&id).is_some() {
+                continue;
+            }
+            match self.migrate_official_v2(&id) {
+                Ok(outcome) => {
+                    log::info!(target: "ardia_app::plugins::v3", "{id} migration: {outcome:?}")
+                }
+                Err(problem) => {
+                    log::warn!(target: "ardia_app::plugins::v3", "{id} didn't migrate: {problem}")
+                }
+            }
+        }
+    }
+
+    pub fn notify_changed(&self) {
+        self.env.changed();
+    }
+
+    pub fn show_officials(&self, shown: &mut [OfficialPlugin]) {
+        let catalog = self.official_catalog();
+        let receipts = official::read_receipts(&self.config.data_dir);
+        for plugin in shown {
+            let Some(receipt) = receipts.get(&plugin.name) else {
+                continue;
+            };
+            plugin.state = OfficialPluginState::Installed;
+            plugin.version = Some(receipt.version.clone()).filter(|v| !v.is_empty());
+            plugin.update = official::entry(&catalog, &plugin.name)
+                .filter(|_| !official::up_to_date(&catalog, &receipts, &plugin.name))
+                .map(|entry| entry.version.clone());
+        }
+    }
+
+    pub fn official_receipt(&self, name: &str) -> Option<Receipt> {
+        official::read_receipts(&self.config.data_dir).remove(name)
+    }
+
+    pub fn serves_official(&self, name: &str) -> bool {
+        official::entry(&self.official_catalog(), name).is_some_and(|entry| entry.v3)
+            || self.official_receipt(name).is_some()
+    }
+
+    pub fn deliver_official(
+        self: &Arc<Self>,
+        name: &str,
+        transport: &dyn Download,
+    ) -> Result<Option<Installed>, String> {
+        if !self.serves_official(name) {
+            return Err(NOT_IN_CATALOG.into());
+        }
+        let delivered = self.update_official(name, transport)?;
+        self.migrate_official_v2(name)?;
+        Ok(delivered)
     }
 
     pub(super) fn unlink_programs(&self, id: &str, uninstalled: bool) {
@@ -134,14 +235,30 @@ impl Manager {
 
     pub fn migrate_official_v2(self: &Arc<Self>, name: &str) -> Result<Migration, String> {
         let _serial = self.lifecycle.lock();
-        let manifest = self
+        let discovered = self
             .manifest(name)
             .ok_or_else(|| format!("there's no manifest 3 {name} plugin"))?;
-        let verified = self.is_verified_official(name);
-        let approved = migrate::legacy_approved(&self.config.data_dir, name);
+        let catalog = self.official_catalog();
+        let snapshot = self
+            .folder(name)
+            .filter(|dir| *dir == self.official_root().join(name))
+            .and_then(|dir| {
+                official::verified_manifest(
+                    &catalog,
+                    &official::read_receipts(&self.config.data_dir),
+                    name,
+                    &dir,
+                )
+            })
+            .filter(|(_, verified)| verified.capability_hash() == discovered.capability_hash());
+        let manifest = snapshot
+            .as_ref()
+            .map_or(discovered, |(_, verified)| verified.clone());
+        let approved =
+            snapshot.is_some() && migrate::legacy_approved(&self.config.data_dir, &catalog, name);
         let outcome = {
             let mut book = self.book.lock();
-            migrate::carry_over(&mut book, &manifest, verified, approved)?
+            migrate::carry_over(&mut book, &manifest, snapshot.is_some(), approved)?
         };
         if outcome == Migration::Migrated {
             self.enable_locked(name)?;
@@ -151,19 +268,29 @@ impl Manager {
     }
 
     pub fn uninstall_official(&self, name: &str) -> Result<(), String> {
-        let receipts = official::read_receipts(&self.config.data_dir);
-        if !receipts.contains_key(name) {
-            return Err(format!("{name} isn't an official plugin Ardia installed"));
-        }
         let _serial = self.lifecycle.lock();
+        if !official::read_receipts(&self.config.data_dir).contains_key(name) {
+            return Err(format!("{name} {NOT_OURS}"));
+        }
         self.disable_locked(name);
         self.unlink_programs(name, true);
         let folder = self.official_root().join(name);
         if std::fs::symlink_metadata(&folder).is_ok() {
-            crate::plugins::official::discard(&folder);
+            let trash = folder.with_file_name(format!(
+                ".{name}.removing-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            if let Err(error) = std::fs::rename(&folder, &trash) {
+                self.discover_locked();
+                self.env.changed();
+                return Err(format!(
+                    "{name}'s folder couldn't be removed ({error}), so it's still installed; try again"
+                ));
+            }
+            crate::plugins::official::discard(&trash);
         }
-        official::forget_receipt(&self.config.data_dir, name)?;
-        let forgotten = self.book.lock().forget(name);
+        let forgot = official::forget_receipt(&self.config.data_dir, name);
+        let forgotten = forgot.and_then(|_| self.book.lock().forget(name));
         self.plugins.lock().remove(name);
         self.discover_locked();
         self.env.changed();

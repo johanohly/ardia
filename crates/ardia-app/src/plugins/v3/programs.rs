@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -7,12 +7,13 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 
 use super::discovery::read_manifest_text;
-use super::manifest::ManifestV3;
+use super::manifest::{self, ManifestV3};
 use super::official::{read_receipts, trusted_copy};
 use super::program_decls::reserved_by;
 use crate::plugins::after_update::{self, Run};
 use crate::plugins::folders::{PinEntry, bundled_pin};
 use crate::plugins::legacy_install::{self, Adoption, LegacyInstall};
+use crate::plugins::official::Pinned;
 use crate::plugins::programs::{self, Places, Program, registry_refusal};
 use crate::plugins::records::approval_hash;
 
@@ -20,6 +21,7 @@ pub const STORE: &str = "ProgramsV3";
 pub const SPOOFED_OFFICIAL: &str = "it says it's one of Ardia's official plugins, but it isn't the copy Ardia's catalog pins, so its programs stay off PATH";
 pub const NO_FOLDER: &str = "its folder couldn't be read";
 pub const ADOPTION_BUSY: &str = "the old ardia install's installer kept its folder locked, so nothing changed; quit it and try again";
+pub const UNREVIEWED: &str = "its plugin.json changed since you approved it, so its programs stay off PATH until you review it again";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkState {
@@ -39,6 +41,7 @@ pub struct Request {
     pub dir: PathBuf,
     pub manifest: ManifestV3,
     pub official: bool,
+    pub approved_hash: String,
 }
 
 #[derive(Default)]
@@ -80,6 +83,14 @@ fn programs_of(manifest: &ManifestV3) -> Vec<Program> {
             path: program.path.clone(),
         })
         .collect()
+}
+
+fn still_reviewed(request: &Request, text: &str) -> bool {
+    manifest::parse(text).is_ok_and(|live| {
+        live.id == request.id
+            && live.capability_hash() == request.approved_hash
+            && live.contributions.programs == request.manifest.contributions.programs
+    })
 }
 
 pub fn refusal(request: &Request, official: bool, pin: &[PinEntry]) -> Option<String> {
@@ -226,6 +237,9 @@ impl Linker {
         let folder_id =
             crate::plugins::folders::folder_id(&request.dir).ok_or(NO_FOLDER.to_owned())?;
         let text = read_manifest_text(&request.dir).ok_or(NO_FOLDER.to_owned())?;
+        if !still_reviewed(request, &text) {
+            return Err(UNREVIEWED.into());
+        }
         let approved = approval_hash(&text, &folder_id);
         let version = Some(request.manifest.version.as_str()).filter(|v| !v.is_empty());
         let adoption = official
@@ -240,20 +254,13 @@ impl Linker {
             &programs_of(&request.manifest),
             &places,
             adoption.as_ref(),
-            pinned,
+            pinned.clone(),
         )?;
         if linked.adoption == Adoption::Busy {
             return Err(ADOPTION_BUSY.into());
         }
-        if official {
-            self.after_update(
-                request,
-                &places,
-                &linked.version,
-                folder_id,
-                approved,
-                generation,
-            );
+        if let Some(pinned) = pinned {
+            self.after_update(request, &places, &linked.version, pinned, generation);
         }
         Ok(LinkState::Linked {
             linked: linked.linked,
@@ -272,43 +279,11 @@ impl Linker {
         request: &Request,
         places: &Places,
         version: &str,
-        folder_id: String,
-        approved: String,
+        pinned: Arc<Pinned>,
         generation: u64,
     ) {
-        let steps: Vec<(String, Vec<String>)> = request
-            .manifest
-            .contributions
-            .programs
-            .iter()
-            .flat_map(|program| {
-                program
-                    .after_update
-                    .iter()
-                    .map(move |arguments| (program.path.clone(), arguments.clone()))
-            })
-            .collect();
-        if steps.is_empty() || !after_update::needs_run(places, &request.id, version) {
+        let Some(run) = self.after_update_run(request, places, version, pinned, generation) else {
             return;
-        }
-        let book = Arc::clone(&self.book);
-        let id = request.id.clone();
-        let run = Run {
-            plugin: request.id.clone(),
-            version: version.to_owned(),
-            steps,
-            environment: after_update::child_environment(places, &self.data_dir, None),
-            places: places.clone(),
-            trusted: Box::new(move |folder| {
-                read_manifest_text(folder)
-                    .is_some_and(|text| approval_hash(&text, &folder_id) == approved)
-            }),
-            still_asked: Box::new(move || {
-                book.lock()
-                    .states
-                    .get(&id)
-                    .is_some_and(|(at, _)| *at == generation)
-            }),
         };
         let carried = crate::counted::carried();
         let spawned = std::thread::Builder::new()
@@ -323,6 +298,51 @@ impl Linker {
                 log::warn!(target: "ardia_app::plugins::v3", "the commands after an update couldn't start")
             }
         }
+    }
+
+    pub(super) fn after_update_run(
+        &self,
+        request: &Request,
+        places: &Places,
+        version: &str,
+        pinned: Arc<Pinned>,
+        generation: u64,
+    ) -> Option<Run> {
+        let steps: Vec<(String, Vec<String>)> = request
+            .manifest
+            .contributions
+            .programs
+            .iter()
+            .flat_map(|program| {
+                program
+                    .after_update
+                    .iter()
+                    .map(move |arguments| (program.path.clone(), arguments.clone()))
+            })
+            .collect();
+        if steps.is_empty() || !after_update::needs_run(places, &request.id, version) {
+            return None;
+        }
+        let book = Arc::clone(&self.book);
+        let id = request.id.clone();
+        Some(Run {
+            plugin: request.id.clone(),
+            version: version.to_owned(),
+            steps,
+            environment: after_update::child_environment(places, &self.data_dir, None),
+            places: places.clone(),
+            trusted: Box::new(move |folder| programs::still_pinned(folder, &pinned)),
+            still_asked: Box::new(move || {
+                book.lock()
+                    .states
+                    .get(&id)
+                    .is_some_and(|(at, _)| *at == generation)
+            }),
+        })
+    }
+
+    pub fn current_generation(&self, id: &str) -> Option<u64> {
+        self.book.lock().states.get(id).map(|(at, _)| *at)
     }
 
     fn legacy_install(&self, id: &str, catalog: &[PinEntry]) -> Option<LegacyInstall> {
@@ -386,6 +406,34 @@ impl Linker {
             programs::remove(id, &places);
         } else {
             programs::withdraw(id, &places, false);
+        }
+    }
+
+    pub fn reconcile(&self, eligible: &BTreeSet<String>, installed: &BTreeSet<String>) {
+        let _serial = self.serial.lock();
+        let Ok(places) = self.places() else {
+            return;
+        };
+        if !places.store.exists() {
+            return;
+        }
+        let stale: Vec<String> = std::fs::read_dir(&places.store)
+            .map(|dir| {
+                dir.filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .filter(|id| manifest::valid_id(id) && !eligible.contains(id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        {
+            let mut book = self.book.lock();
+            for id in &stale {
+                book.states.remove(id);
+                book.requests.remove(id);
+            }
+        }
+        programs::withdraw_all_but(eligible, &places, installed);
+        for id in stale.iter().filter(|id| !installed.contains(*id)) {
+            programs::remove(id, &places);
         }
     }
 

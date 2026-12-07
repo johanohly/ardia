@@ -17,7 +17,7 @@ use crate::plugins::programs;
 use crate::plugins::programs::tests::{Scratch, program_file, programs_of, scratch, write_script};
 use crate::plugins::records::approval_hash;
 
-struct NoBrowser;
+pub struct NoBrowser;
 
 impl V3Env for NoBrowser {
     fn state(&self) -> Option<Arc<ardia_state::BrowserState>> {
@@ -45,7 +45,7 @@ impl V3Env for NoBrowser {
     fn toast(&self, _title: &str, _message: &str) {}
 }
 
-struct Quiet;
+pub struct Quiet;
 
 impl UiSink for Quiet {
     fn send(&self, _op: UiOp) {}
@@ -122,14 +122,15 @@ pub fn trust(bench: &Bench, id: &str, dir: &Path) {
         reserved_programs: Vec::new(),
         example: None,
         legacy_install: None,
+        v3: true,
     }]);
 }
 
-fn tool(name: &str) -> String {
+pub fn tool(name: &str) -> String {
     format!(r#"{{"name":"{name}","path":"bin/{}"}}"#, program_file(name))
 }
 
-fn enable(manager: &Arc<Manager>, id: &str) {
+pub fn enable(manager: &Arc<Manager>, id: &str) {
     manager.discover();
     manager.set_grant(id, AccessToggle::Enabled, true).unwrap();
     manager.enable(id).unwrap();
@@ -246,6 +247,7 @@ fn reserved_names_official_and_claims_are_not_self_asserted() {
         dir,
         manifest: parse(&text).unwrap(),
         official: false,
+        approved_hash: parse(&text).unwrap().capability_hash(),
     });
     assert_eq!(state, Some(LinkState::Failed(SPOOFED_OFFICIAL.into())));
     assert!(std::fs::symlink_metadata(launcher(&bench.scratch, "ardia")).is_err());
@@ -343,7 +345,7 @@ fn the_programs_module_sees_and_relinks_only_its_own_programs() {
     );
 }
 
-fn marking_plugin(dir: &Path, version: &str, marks: &Path) -> String {
+pub fn marking_plugin(dir: &Path, version: &str, marks: &Path) -> String {
     let step = format!(
         r#"{{"name":"kit","path":"bin/{}","afterUpdate":[["after",{}]]}}"#,
         program_file("kit"),
@@ -364,7 +366,7 @@ fn marking_plugin(dir: &Path, version: &str, marks: &Path) -> String {
     text
 }
 
-fn runs(marks: &Path) -> usize {
+pub fn runs(marks: &Path) -> usize {
     std::fs::read_to_string(marks).map_or(0, |text| text.lines().count())
 }
 
@@ -380,6 +382,7 @@ fn after_update_runs_once_per_version_and_only_for_official_copies() {
             dir: dir.clone(),
             manifest: parse(text).unwrap(),
             official,
+            approved_hash: parse(text).unwrap().capability_hash(),
         })
     };
     let first = marking_plugin(&dir, "1.0.0", &marks);
@@ -439,6 +442,7 @@ fn an_official_plugin_takes_over_its_v2_launcher_without_a_gap() {
         dir: dir.clone(),
         manifest: parse(&text).unwrap(),
         official,
+        approved_hash: parse(&text).unwrap().capability_hash(),
     };
     let refused = bench.manager.programs().link(request(false));
     assert_eq!(refused, Some(LinkState::Failed(SPOOFED_OFFICIAL.into())));
@@ -476,6 +480,7 @@ fn relinking_checks_the_official_copy_again() {
         dir: dir.clone(),
         manifest: parse(&text).unwrap(),
         official: true,
+        approved_hash: parse(&text).unwrap().capability_hash(),
     });
     assert!(
         matches!(linked, Some(LinkState::Linked { .. })),

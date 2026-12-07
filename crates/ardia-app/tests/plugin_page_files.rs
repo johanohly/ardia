@@ -218,6 +218,7 @@ mod macos {
             reserved_programs: Vec::new(),
             example: None,
             legacy_install: None,
+            v3: false,
         };
         let store = Store::new(root.join("OfficialPlugins"));
         let scratch = store.make_scratch("notes", ".fetch-").unwrap();

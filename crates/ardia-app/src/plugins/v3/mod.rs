@@ -45,6 +45,8 @@ mod hardening_tests;
 mod inflight_tests;
 #[cfg(test)]
 mod late_tests;
+#[cfg(all(test, unix))]
+mod official_guard_tests;
 #[cfg(test)]
 mod pillars_tests;
 #[cfg(test)]
@@ -167,6 +169,30 @@ pub fn start_in_background(manager: &Arc<Manager>) {
     if spawned.is_err() {
         log::warn!(target: "ardia_app::plugins::v3", "couldn't start programmable plugins");
     }
+}
+
+pub fn deliver_official_in_background(
+    manager: &Arc<Manager>,
+    name: &str,
+) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    let (answer, reply) = futures::channel::oneshot::channel();
+    let manager = Arc::clone(manager);
+    let name = name.to_owned();
+    let spawned = crate::counted::thread_under(
+        "ardia-plugins-v3-official",
+        crate::counted::token(),
+        move || {
+            let delivered = manager
+                .deliver_official(&name, &crate::plugins::official::HttpDownload)
+                .map(|_| ());
+            manager.notify_changed();
+            let _ = answer.send(delivered);
+        },
+    );
+    if spawned.is_err() {
+        log::warn!(target: "ardia_app::plugins::v3", "couldn't start the official plugin download");
+    }
+    reply
 }
 
 fn plugin_look(

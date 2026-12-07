@@ -6,18 +6,20 @@ use std::sync::atomic::AtomicBool;
 use super::super::migrate::Migration;
 use super::super::programs_tests::{Bench, bench, launcher};
 use super::*;
+use crate::plugins::folders::OFFICIAL_FOLDER;
 use crate::plugins::folders::PinEntry;
 use crate::plugins::legacy_install::{KNOWN_ROOTS, LegacySpec};
-use crate::plugins::official::tests::{Entry, file, gz, sha, tar};
-use crate::plugins::official::{FetchFailure, Limits};
+use crate::plugins::official::tests::{Entry, file, gz, pin_entry, sha, tar};
+use crate::plugins::official::{FetchFailure, Limits, Store, folder_id, verify_and_publish};
+use crate::plugins::records::approval_hash;
 
-fn cli_manifest(version: &str, extra_caps: &str) -> String {
+pub fn cli_manifest(version: &str, extra_caps: &str) -> String {
     format!(
         r#"{{"manifest":3,"id":"cli","name":"Command Line","version":"{version}","official":true,"capabilities":{{"programs":true{extra_caps}}},"contributes":{{"programs":[{{"name":"ardia","path":"bin/ardia","claim":true}}]}}}}"#
     )
 }
 
-fn archive(version: &str, extra_caps: &str) -> Vec<u8> {
+pub fn archive(version: &str, extra_caps: &str) -> Vec<u8> {
     let text = cli_manifest(version, extra_caps);
     gz(&tar(&[
         Entry {
@@ -42,7 +44,7 @@ fn archive(version: &str, extra_caps: &str) -> Vec<u8> {
     ]))
 }
 
-fn entry(bytes: &[u8], legacy: Option<LegacySpec>) -> PinEntry {
+pub fn entry(bytes: &[u8], legacy: Option<LegacySpec>) -> PinEntry {
     PinEntry {
         name: "cli".into(),
         title: "Command Line".into(),
@@ -57,10 +59,11 @@ fn entry(bytes: &[u8], legacy: Option<LegacySpec>) -> PinEntry {
         reserved_programs: vec!["ardia".into()],
         example: None,
         legacy_install: legacy,
+        v3: true,
     }
 }
 
-fn saved(bench: &Bench, bytes: &[u8]) -> PathBuf {
+pub fn saved(bench: &Bench, bytes: &[u8]) -> PathBuf {
     let path = bench
         .scratch
         .root
@@ -69,7 +72,7 @@ fn saved(bench: &Bench, bytes: &[u8]) -> PathBuf {
     path
 }
 
-struct Served(Vec<u8>);
+pub struct Served(pub Vec<u8>);
 
 impl Download for Served {
     fn download(
@@ -85,12 +88,50 @@ impl Download for Served {
     }
 }
 
-fn approve_v2(data: &Path) {
+pub fn record_v2(data: &Path, approved: &str) {
     let record = serde_json::json!({
         "version": 1,
-        "plugins": { "cli": { "enabled": true, "approved": "a".repeat(64) } }
+        "plugins": { "cli": { "enabled": true, "approved": approved } }
     });
     std::fs::write(data.join("plugins.json"), record.to_string()).unwrap();
+}
+
+pub fn install_v2(bench: &Bench) -> String {
+    let text = r#"{"name":"cli","version":"1.0.0","official":true}"#;
+    let bytes = gz(&tar(&[
+        Entry {
+            path: "cli/",
+            body: b"",
+            mode: 0o755,
+            kind: b'5',
+        },
+        file("cli/plugin.json", text.as_bytes()),
+    ]));
+    let legacy = pin_entry("cli", &bytes);
+    let archive = bench.scratch.root.join("cli-v2.tar.gz");
+    std::fs::write(&archive, &bytes).unwrap();
+    let store = Store::new(bench.data.join(OFFICIAL_FOLDER));
+    let scratch = store.make_scratch("cli", ".fetch-").unwrap();
+    verify_and_publish(
+        &legacy,
+        std::slice::from_ref(&legacy),
+        &archive,
+        &scratch,
+        &store,
+    )
+    .unwrap();
+    assert!(store.activate("cli", &legacy.sha256));
+    let mut catalog = bench.manager.official_catalog();
+    for pinned in catalog.iter_mut().filter(|pinned| pinned.name == "cli") {
+        pinned.trusted.push(legacy.sha256.clone());
+    }
+    bench.manager.set_official_catalog(catalog);
+    approval_hash(text, &folder_id(&legacy.sha256))
+}
+
+pub fn approve_v2(bench: &Bench) {
+    let approved = install_v2(bench);
+    record_v2(&bench.data, &approved);
 }
 
 #[test]
@@ -212,7 +253,7 @@ fn a_v2_approval_carries_over_once_and_only_to_a_verified_official_copy() {
         bench.manager.migrate_official_v2("cli").unwrap(),
         Migration::NotApproved
     );
-    approve_v2(&bench.data);
+    approve_v2(&bench);
     let folder = bench.manager.official_root().join("cli/bin/ardia");
     let kept = std::fs::read(&folder).unwrap();
     std::fs::write(&folder, "#!/bin/sh\necho swapped\n").unwrap();
@@ -295,7 +336,7 @@ fn the_old_shell_install_is_adopted_into_the_v3_copy() {
         .manager
         .install_official_archive("cli", &saved(&bench, &good))
         .unwrap();
-    approve_v2(&bench.data);
+    approve_v2(&bench);
     assert_eq!(
         bench.manager.migrate_official_v2("cli").unwrap(),
         Migration::Migrated

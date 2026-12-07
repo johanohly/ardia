@@ -938,6 +938,69 @@ pub fn unpack(
     walk(&mut tar, top, limits, &inflation, &mut sink)
 }
 
+struct PinningExtract<'a> {
+    extract: Extract<'a>,
+    digest: DigestSink,
+    manifest: Vec<u8>,
+}
+
+impl Sink for PinningExtract<'_> {
+    fn folder(&mut self, path: &str) -> Result<(), String> {
+        self.extract.folder(path)?;
+        self.digest.folder(path)
+    }
+
+    fn file(&mut self, path: &str) -> Result<(), String> {
+        self.extract.file(path)?;
+        self.digest.file(path)
+    }
+
+    fn bytes(&mut self, path: &str, chunk: &[u8]) -> Result<(), String> {
+        if path == MANIFEST_FILE {
+            if self.manifest.len() + chunk.len() > MANIFEST_LIMIT as usize {
+                return Err(format!("its {MANIFEST_FILE} is too big"));
+            }
+            self.manifest.extend_from_slice(chunk);
+        }
+        self.extract.bytes(path, chunk)?;
+        self.digest.bytes(path, chunk)
+    }
+
+    fn done(&mut self, path: &str, executable: bool) -> Result<(), String> {
+        self.extract.done(path, executable)?;
+        self.digest.done(path, executable)
+    }
+}
+
+pub struct Unpacked {
+    pub pinned: Pinned,
+    pub manifest: Vec<u8>,
+}
+
+pub fn unpack_pinned(
+    archive: &mut File,
+    top: &str,
+    stage: &Path,
+    scratch: &Path,
+    limits: &Limits,
+) -> Result<Unpacked, String> {
+    let mut tar = anonymous_file(scratch).ok_or("the download couldn't be unpacked")?;
+    let inflation = gunzip(archive, &mut tar, limits)?;
+    let mut sink = PinningExtract {
+        extract: Extract { stage, out: None },
+        digest: DigestSink::default(),
+        manifest: Vec::new(),
+    };
+    walk(&mut tar, top, limits, &inflation, &mut sink)?;
+    Ok(Unpacked {
+        pinned: Pinned {
+            payload: digest_lines(sink.digest.lines),
+            files: sink.digest.files,
+        },
+        manifest: sink.manifest,
+    })
+}
+
 pub fn archive_payload_digest(
     archive: &mut File,
     top: &str,

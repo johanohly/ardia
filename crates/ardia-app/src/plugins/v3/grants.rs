@@ -165,6 +165,18 @@ impl GrantBook {
         self.commit(&manifest.id, grants, on)
     }
 
+    pub fn migrate_official_grant(&mut self, manifest: &ManifestV3) -> Result<bool, String> {
+        let grants = Grants {
+            approved: manifest.capability_hash(),
+            enabled: true,
+            ..Grants::default()
+        };
+        if self.plugins.get(&manifest.id) == Some(&grants) {
+            return Ok(false);
+        }
+        self.commit(&manifest.id, grants, true)
+    }
+
     pub fn turn_off(&mut self, id: &str) -> Result<bool, String> {
         let Some(mut grants) = self.plugins.get(id).cloned() else {
             return Ok(false);
